@@ -33,10 +33,10 @@ export type LeadContactSignals = {
 };
 
 export const LEAD_PRICING_TABLE: Array<{ key: LeadPricingTierKey; label: string; unitAmountCents: number; helperText: string }> = [
-  { key: "basic", label: "Base", unitAmountCents: 5, helperText: "Registro com dados cadastrais essenciais." },
-  { key: "phone", label: "Contato", unitAmountCents: 10, helperText: "Registro com informações adicionais úteis para abordagem." },
-  { key: "email", label: "Contato plus", unitAmountCents: 15, helperText: "Registro com mais sinais disponíveis para prospecção." },
-  { key: "complete", label: "Completo", unitAmountCents: 20, helperText: "Registro com maior nível de detalhamento disponível." }
+  { key: "basic", label: "Base", unitAmountCents: 5, helperText: "Dados cadastrais, sem telefone ou e-mail identificados." },
+  { key: "phone", label: "Contato", unitAmountCents: 10, helperText: "Telefone identificado, sem e-mail identificado." },
+  { key: "email", label: "Contato plus", unitAmountCents: 15, helperText: "E-mail identificado, sem telefone identificado." },
+  { key: "complete", label: "Completo", unitAmountCents: 20, helperText: "Telefone e e-mail identificados." }
 ];
 
 const EMAIL_REGEX = /[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi;
