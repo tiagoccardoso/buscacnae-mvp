@@ -1,12 +1,10 @@
 import Link from "next/link";
-import { SearchFilterBuilder } from "@/components/search-filter-builder";
-import { SearchSubmitButton } from "@/components/search-submit-button";
+import { PublicSearchForm } from "@/components/public-search-form";
 import { SectionHeader } from "@/components/ui/section-header";
 import { TrustBlock } from "@/components/trust-block";
 import { DeliveryPreview } from "@/components/delivery-preview";
 import { CommercialFaq } from "@/components/commercial-faq";
 import { UseCasesSection } from "@/components/use-cases-section";
-import { startPublicSearchAction } from "@/app/home-actions";
 import { buildPageMetadata } from "@/lib/seo";
 import { homeHighlights, minimumCheckoutAmount, pricingTiers } from "@/lib/site-content";
 import { createDbClient } from "@/lib/db-client";
@@ -114,22 +112,7 @@ export default async function HomePage({ searchParams }: HomePageProps) {
             {reuseMessage ? <div className="notice success">{reuseMessage}</div> : null}
             {error ? <div className="notice danger" role="alert">{error}</div> : null}
 
-            <form
-              action={startPublicSearchAction}
-              className="search-form"
-              data-analytics-event="search_started"
-              data-analytics-label="Home search form"
-              aria-label="Pesquisa de empresas por CNAE e região"
-            >
-              <SearchFilterBuilder {...reuseDefaults} />
-
-              <div className="search-submit">
-                <SearchSubmitButton idleLabel="Ver volume e valor da lista" pendingLabel="Pesquisando e calculando o valor..." />
-                <p className="footnote">
-                  Você pesquisa primeiro. O e-mail só é pedido antes do checkout, junto com o envio do acesso para acompanhar a compra depois.
-                </p>
-              </div>
-            </form>
+            <PublicSearchForm {...reuseDefaults} />
           </div>
 
           <ul className="hero-highlights" aria-label="Destaques">

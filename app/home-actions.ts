@@ -35,7 +35,10 @@ function parseYearInput(value: FormDataEntryValue | null) {
   return Number.isInteger(parsed) && parsed >= 1900 && parsed <= currentYear ? parsed : null;
 }
 
-export async function startPublicSearchAction(formData: FormData) {
+export async function startPublicSearchAction(
+  _previousState: { error: string },
+  formData: FormData
+): Promise<{ error: string }> {
   const user = await getCurrentUser();
 
   const email = String(user?.email ?? "").trim().toLowerCase();
@@ -70,7 +73,7 @@ export async function startPublicSearchAction(formData: FormData) {
   });
 
   if (!result.ok) {
-    redirect(`/?error=${encodeURIComponent(result.error)}`);
+    return { error: result.error };
   }
 
   redirect(`/checkout/${result.data.orderId}`);

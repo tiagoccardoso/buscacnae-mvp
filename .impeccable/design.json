@@ -1,0 +1,126 @@
+{
+  "schemaVersion": 2,
+  "generatedAt": "2026-12-05T00:00:00-03:00",
+  "title": "Design System: BuscaCNAE",
+  "extensions": {
+    "colorMeta": {
+      "primary": {
+        "role": "primary",
+        "displayName": "Azul BuscaCNAE",
+        "canonical": "#0A5CE6"
+      },
+      "neutral-canvas": {
+        "role": "neutral",
+        "displayName": "Cinza claro",
+        "canonical": "#F5F5F7"
+      },
+      "text-secondary": {
+        "role": "neutral",
+        "displayName": "Texto secundário",
+        "canonical": "#626267"
+      },
+      "text-tertiary": {
+        "role": "neutral",
+        "displayName": "Texto terciário",
+        "canonical": "#6E6E73"
+      }
+    },
+    "typographyMeta": {
+      "display": {
+        "displayName": "Títulos de página",
+        "purpose": "Títulos principais e áreas de destaque, com escala responsiva."
+      },
+      "body": {
+        "displayName": "Texto de interface",
+        "purpose": "Conteúdo, filtros e leitura de dados."
+      }
+    },
+    "shadows": [
+      {
+        "name": "shadow-1",
+        "value": "0 1px 2px rgba(0, 0, 0, 0.04), 0 1px 1px rgba(0, 0, 0, 0.03)",
+        "purpose": "Sombra de contato para cards no tema claro."
+      },
+      {
+        "name": "shadow-2",
+        "value": "0 4px 14px rgba(0, 0, 0, 0.06), 0 1px 3px rgba(0, 0, 0, 0.05)",
+        "purpose": "Elevação leve de popovers e superfícies que sobrepõem o conteúdo."
+      },
+      {
+        "name": "shadow-3",
+        "value": "0 12px 32px rgba(0, 0, 0, 0.10), 0 2px 6px rgba(0, 0, 0, 0.05)",
+        "purpose": "Camadas flutuantes de maior destaque."
+      }
+    ],
+    "motion": [
+      {
+        "name": "ease-out",
+        "value": "cubic-bezier(0.23, 1, 0.32, 1)",
+        "purpose": "Transições de interface e hover."
+      },
+      {
+        "name": "duration-fast",
+        "value": "180ms",
+        "purpose": "Feedback de hover e popovers pequenos."
+      },
+      {
+        "name": "duration-base",
+        "value": "260ms",
+        "purpose": "Trocas de estado e menus."
+      }
+    ],
+    "breakpoints": [
+      { "name": "sm", "value": "640px" },
+      { "name": "md", "value": "820px" },
+      { "name": "lg", "value": "1080px" },
+      { "name": "xl", "value": "1280px" }
+    ]
+  },
+  "components": [
+    {
+      "name": "Botão primário",
+      "kind": "button",
+      "refersTo": "button-primary",
+      "description": "Ação de maior prioridade na tela.",
+      "html": "<button class=\"button\">Buscar empresas</button>",
+      "css": ".button { min-height: 2.25rem; padding: 0 1rem; border: 0; border-radius: 999px; background: #0A5CE6; color: #FFFFFF; font-size: 0.9375rem; font-weight: 600; transition: background-color 180ms cubic-bezier(0.23, 1, 0.32, 1), transform 100ms cubic-bezier(0.23, 1, 0.32, 1); } .button:hover { background: #0850C9; } .button:focus-visible { outline: 2px solid #0A5CE6; outline-offset: 2px; }"
+    },
+    {
+      "name": "Campo de formulário",
+      "kind": "input",
+      "refersTo": "input",
+      "description": "Entrada de texto e seleção com foco visível.",
+      "html": "<label class=\"field\"><span class=\"field-label\">Município</span><input class=\"input\" name=\"municipio\" /></label>",
+      "css": ".input { width: 100%; min-height: 2.75rem; padding: 0 1rem; border: 1px solid rgba(0, 0, 0, 0.16); border-radius: 12px; background: #FFFFFF; color: #1D1D1F; font-size: 1rem; } .input:focus-visible { border-color: #0A5CE6; box-shadow: 0 0 0 4px rgba(10, 92, 230, 0.32); outline: none; }"
+    }
+  ],
+  "narrative": {
+    "northStar": "Prospecção clara e previsível",
+    "overview": "O BuscaCNAE apresenta dados empresariais para apoiar decisões e rotinas de prospecção. A interface deve parecer profissional e precisa: conteúdo legível, nomes consistentes e estados que mostrem com clareza o que pode ser feito e o que aconteceu. A linguagem visual combina o Azul BuscaCNAE com neutros claros, superfícies planas e contornos discretos.",
+    "keyCharacteristics": [
+      "Clareza operacional: filtros, resultados e ações com hierarquia reconhecível.",
+      "Precisão: textos objetivos, escala tipográfica legível e cor semântica consistente.",
+      "Discrição: poucos efeitos decorativos; elevação leve reservada às superfícies que precisam se separar."
+    ],
+    "rules": [
+      {
+        "name": "Contraste de texto auxiliar",
+        "body": "No tema claro, use os tokens secundários e terciários que atingem contraste AA nos fundos neutros definidos.",
+        "section": "colors"
+      },
+      {
+        "name": "Planos leves",
+        "body": "Priorize hierarquia e bordas discretas; use sombra somente para separar superfícies elevadas ou flutuantes.",
+        "section": "elevation"
+      }
+    ],
+    "dos": [
+      "Do usar tokens semânticos para cores, espaços e estados.",
+      "Do manter texto e rótulos claros em português brasileiro."
+    ],
+    "donts": [
+      "Don't use cor como único indicador de status.",
+      "Don't inventar novas cores de marca ou sombras decorativas fora dos tokens."
+    ]
+  }
+}

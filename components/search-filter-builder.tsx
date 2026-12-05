@@ -486,7 +486,7 @@ export function SearchFilterBuilder({
     const controller = new AbortController();
     const params = new URLSearchParams({
       q: debouncedCnaeQuery.trim(),
-      limit: debouncedCnaeQuery.trim() ? "40" : "30"
+      limit: debouncedCnaeQuery.trim() ? "40" : "8"
     });
 
     setCnaesLoading(true);
