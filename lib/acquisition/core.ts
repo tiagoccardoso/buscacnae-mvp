@@ -71,6 +71,7 @@ export async function createQuote(input: {
   provider: AcquisitionProvider;
   ttlHours: number;
   maxQuotesPerHour?: number;
+  maxQuotesPerDay?: number;
   /** Só vira true depois que o custo real da contagem (limite 1) for validado com créditos reais. */
   countsConfirmed?: boolean;
 }): Promise<Quote> {
@@ -91,8 +92,13 @@ export async function createQuote(input: {
   }
 
   // Cada cotação nova custa até 4 créditos: limite por cliente/hora e uma única consulta por filtro ao mesmo tempo.
-  const recent = (await sql`SELECT count(*)::int AS n FROM acquisition_quotes WHERE profile_id = ${input.profileId} AND created_at > NOW() - INTERVAL '1 hour'`) as Array<{ n: number }>;
-  if ((recent[0]?.n ?? 0) >= (input.maxQuotesPerHour ?? 30)) throw new AcquisitionError("rate_limited", "Muitas cotações em pouco tempo. Tente novamente mais tarde.");
+  const recent = (await sql`
+    SELECT count(*) FILTER (WHERE created_at > NOW() - INTERVAL '1 hour')::int AS hour, count(*)::int AS day
+    FROM acquisition_quotes WHERE profile_id = ${input.profileId} AND created_at > NOW() - INTERVAL '1 day'
+  `) as Array<{ hour: number; day: number }>;
+  if ((recent[0]?.hour ?? 0) >= (input.maxQuotesPerHour ?? 30) || (recent[0]?.day ?? 0) >= (input.maxQuotesPerDay ?? 150)) {
+    throw new AcquisitionError("rate_limited", "Muitas cotações em pouco tempo. Tente novamente mais tarde.");
+  }
   const lease = await acquireProviderLease(`quote:${hash}`, 60_000);
   if (!lease.acquired && !lease.degraded) {
     for (let i = 0; i < 20; i += 1) {

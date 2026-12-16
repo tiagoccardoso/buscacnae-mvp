@@ -81,7 +81,7 @@ evento + pedido numa única instrução; valor/moeda conferidos) → Aquisição
 pedido que **falha fechada**, lotes de até 5 páginas) → Entrega. Reembolso proporcional automático se entregar menos
 (`floor(pago × não entregues ÷ contratados)`, intenção registrada antes de chamar o Stripe, chave de idempotência com o total).
 Divergência de pagamento (valor/moeda/pedido inexistente) = nada adquirido + reembolso integral. Orçamento: contador atômico
-por ciclo (mês) via `ACQUISITION_CREDIT_LIMIT`; falta de orçamento = pedido `failed` e reembolso integral.
+por ciclo (mês calendário, UTC). O teto vem da configuração `budget.cycle_credit_limit` (Administração → Configurações); com 0 vale o total de créditos do plano cadastrado; `ACQUISITION_CREDIT_LIMIT` é só o padrão inicial e o valor salvo no painel tem precedência. Falha de leitura das configurações mantém o último valor bom. Falta de orçamento = pedido `failed` e reembolso integral.
 
 Retomada: `GET /api/acquisition/resume` (cron; `Authorization: Bearer $CRON_SECRET`) continua pedidos `paid/processing` parados,
 conclui reembolsos pendentes e pedidos terminais sem reembolso. **Falta registrar o cron na Vercel** (plano ainda não verificado;
@@ -95,3 +95,10 @@ Riscos residuais conhecidos:
   (conexão única) e **não provam concorrência real**.
 - Custo da contagem (`limite: 1`) **não confirmado** com créditos reais (teste adiado); cotações saem com `counts_confirmed=false`.
 - Cada cotação nova gasta até 4 créditos (limite de 30/hora por cliente e uma consulta por filtro por vez).
+
+
+## Fase C — painel e configurações
+
+- `/admin/configuracoes`: TTLs de cache, limites de orçamentos por cliente (hora/dia), teto de créditos e margem mínima; cada alteração é validada e auditada (valor anterior e novo) na mesma transação.
+- `/admin/eficiencia`: créditos por origem/motivo e por dia, cache, funil orçamento → pedido → entrega, reembolsos e margem estimada por empresa (inclui os créditos gastos nas contagens dos orçamentos). Pedidos pagos, receita, entregas e créditos usam a mesma janela (`paid_at`).
+- Alertas calculados ao abrir a tela (créditos 50/70/85/95/100%, projeção após 3 dias de ciclo, margem, reembolsos, erros, pedidos parados). Não há envio por e-mail.

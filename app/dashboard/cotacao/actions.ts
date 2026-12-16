@@ -46,9 +46,13 @@ export async function createQuoteAction(formData: FormData) {
 
   let quoteId: string;
   try {
-    const ttlHours = await getNumericSetting("cache.count_ttl_hours");
+    const [ttlHours, maxQuotesPerHour, maxQuotesPerDay] = await Promise.all([
+      getNumericSetting("cache.count_ttl_hours"),
+      getNumericSetting("limits.quotes_per_hour"),
+      getNumericSetting("limits.quotes_per_day")
+    ]);
     const quote = await runWithUsageContext({ profileId: user.id, feature: "quote", reason: "pre_payment_count" }, () =>
-      createQuote({ profileId: user.id, filters: built.filters, provider: casaDosDadosAcquisitionProvider, ttlHours })
+      createQuote({ profileId: user.id, filters: built.filters, provider: casaDosDadosAcquisitionProvider, ttlHours, maxQuotesPerHour, maxQuotesPerDay })
     );
     quoteId = quote.id;
   } catch (error) {

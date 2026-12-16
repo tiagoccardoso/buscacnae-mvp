@@ -1,6 +1,8 @@
 import { createHash } from "node:crypto";
 import { sql } from "@/lib/db";
 import { fetchCasaDosDadosPage } from "@/lib/discovery/providers/casadosdados";
+import { getCostConfig } from "@/lib/admin/metrics";
+import { getNumericSetting } from "@/lib/settings/platform-settings";
 import { runWithUsageContext } from "@/lib/usage/context";
 import { createOneTimeCheckoutSession, getStripeClient } from "@/lib/stripe";
 import {
@@ -23,10 +25,15 @@ export function isAcquisitionFlowEnabled(): boolean {
   return process.env.ACQUISITION_FLOW_ENABLED === "true";
 }
 
-/** Limite de créditos do ciclo para reservas (vazio = sem teto). Configurado por env até existir a tela de configurações. */
-function creditLimit(): number | null {
-  const value = Number(process.env.ACQUISITION_CREDIT_LIMIT);
-  return Number.isFinite(value) && value > 0 ? Math.trunc(value) : null;
+/**
+ * Teto de créditos reservados por ciclo: o valor configurado no painel; com 0, os créditos do plano cadastrado;
+ * só sem plano cadastrado não há teto (o painel de eficiência alerta).
+ */
+async function creditLimit(): Promise<number | null> {
+  const value = await getNumericSetting("budget.cycle_credit_limit");
+  if (value > 0) return value;
+  const plan = await getCostConfig("casadosdados");
+  return plan?.creditsTotal && plan.creditsTotal > 0 ? plan.creditsTotal : null;
 }
 
 export const casaDosDadosAcquisitionProvider: AcquisitionProvider = {
@@ -74,8 +81,8 @@ async function refundViaStripe(orderId: string) {
 
 /** Trabalho do pedido depois do pagamento: um lote de aquisição e, se não entregou tudo, o reembolso proporcional. */
 export async function processPaidOrder(orderId: string, options: { maxPagesPerStep?: number } = {}) {
-  const step = await runWithUsageContext({ feature: "acquisition", reason: "post_payment_acquisition" }, () =>
-    runAcquisitionStep({ orderId, provider: casaDosDadosAcquisitionProvider, creditLimit: creditLimit(), maxPagesPerStep: options.maxPagesPerStep })
+  const step = await runWithUsageContext({ feature: "acquisition", reason: "post_payment_acquisition" }, async () =>
+    runAcquisitionStep({ orderId, provider: casaDosDadosAcquisitionProvider, creditLimit: await creditLimit(), maxPagesPerStep: options.maxPagesPerStep })
   );
   if (step.status === "partially_fulfilled" || step.status === "failed") await refundViaStripe(orderId);
   return step;
