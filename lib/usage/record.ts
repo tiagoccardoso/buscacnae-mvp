@@ -12,7 +12,7 @@ export type UsageEventInput = {
   httpStatus?: number | null;
   durationMs?: number | null;
   quantity?: number;
-  unit?: "request" | "row";
+  unit?: "request" | "row" | "token";
   fromCache?: boolean;
   /** Chave de idempotência; por padrão gera uma nova a cada evento (cada tentativa/retry é um evento distinto). */
   idempotencyKey?: string;

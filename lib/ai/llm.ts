@@ -1,3 +1,4 @@
+import { recordProviderUsage } from "@/lib/usage/record";
 import { AI_DIMENSION_LABELS, type AiDimension, type AiToolName } from "@/lib/ai/types";
 import { RAW_PLAN_JSON_SCHEMA, validateRawPlan, type RawPlan } from "@/lib/ai/plan";
 import { checkNumbers, sanitizeInterpretation } from "@/lib/ai/narrate";
@@ -91,6 +92,7 @@ function withoutUnsupported(model: string, body: Record<string, unknown>) {
 async function callResponses(config: LlmConfig, body: Record<string, unknown>): Promise<string | null> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), config.timeoutMs);
+  const startedAt = Date.now();
   try {
     const response = await (config.fetchImpl ?? fetch)("https://api.openai.com/v1/responses", {
       method: "POST",
@@ -100,11 +102,24 @@ async function callResponses(config: LlmConfig, body: Record<string, unknown>): 
     });
     if (!response.ok) {
       console.warn("[ai] modelo respondeu", response.status);
+      await recordProviderUsage({ provider: "openai", operation: "response", status: "error", httpStatus: response.status, durationMs: Date.now() - startedAt });
       return null;
     }
-    return extractOutputText(await response.json());
+    const payload = await response.json();
+    // Tokens informados pela própria resposta (sem conteúdo de prompt/saída).
+    const tokens = Number((payload as { usage?: { total_tokens?: unknown } })?.usage?.total_tokens);
+    await recordProviderUsage({
+      provider: "openai",
+      operation: "response",
+      status: "ok",
+      quantity: Number.isFinite(tokens) && tokens > 0 ? tokens : 1,
+      unit: Number.isFinite(tokens) && tokens > 0 ? "token" : "request",
+      durationMs: Date.now() - startedAt
+    });
+    return extractOutputText(payload);
   } catch (error) {
     console.warn("[ai] falha ao chamar o modelo", { name: error instanceof Error ? error.name : "unknown" });
+    await recordProviderUsage({ provider: "openai", operation: "response", status: "error", durationMs: Date.now() - startedAt });
     return null;
   } finally {
     clearTimeout(timer);

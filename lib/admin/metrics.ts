@@ -167,3 +167,112 @@ export async function getRecentAudit(limit = 50) {
     return [];
   }
 }
+
+// ---------- Fase 2: financeiro, IA, usuários e integrações ----------
+
+export type RevenueSummary = {
+  paidCount: number;
+  grossCents: number;
+  byOrigin: Array<{ origin: string; count: number; grossCents: number }>;
+};
+
+/** Receita BRUTA paga (status "paid") nas três tabelas de pedidos. Pedidos filhos de um lote (mesma sessão de checkout) são excluídos: o valor entra uma vez, pelo lote. Descontos, reembolsos e taxas do Stripe NÃO estão no banco: ficam indisponíveis. */
+export async function getRevenueSummary(since: Date): Promise<RevenueSummary | null> {
+  try {
+    const iso = since.toISOString();
+    const rows = (await sql`
+      SELECT 'Acesso à lista' AS origin, count(*) AS n, COALESCE(sum(total_amount_cents), 0) AS cents FROM search_access_orders o WHERE o.status = 'paid' AND o.currency = 'brl' AND o.paid_at >= ${iso}
+        AND NOT EXISTS (SELECT 1 FROM search_access_bulk_orders b WHERE b.status = 'paid' AND b.stripe_checkout_session_id IS NOT NULL AND b.stripe_checkout_session_id = o.stripe_checkout_session_id)
+      UNION ALL
+      SELECT 'Lotes', count(*), COALESCE(sum(total_amount_cents), 0) FROM search_access_bulk_orders WHERE status = 'paid' AND currency = 'brl' AND paid_at >= ${iso}
+      UNION ALL
+      SELECT 'Formatação com IA', count(*), COALESCE(sum(amount_cents), 0) FROM search_ai_format_orders WHERE status = 'paid' AND currency = 'brl' AND paid_at >= ${iso}
+    `) as Record<string, unknown>[];
+    const byOrigin = rows.map((r) => ({ origin: String(r.origin), count: num(r.n), grossCents: num(r.cents) }));
+    return { paidCount: byOrigin.reduce((a, b) => a + b.count, 0), grossCents: byOrigin.reduce((a, b) => a + b.grossCents, 0), byOrigin };
+  } catch {
+    return null;
+  }
+}
+
+/** Custo por crédito = mensalidade ÷ créditos contratados (estimativa; ignora excedentes e descontos contratuais). */
+export function estimateUnitCostCents(config: Pick<CostConfig, "monthlyFeeCents" | "creditsTotal"> | null) {
+  if (!config || config.monthlyFeeCents === null || !config.creditsTotal) return null;
+  return config.monthlyFeeCents / config.creditsTotal;
+}
+
+/** Margem de contribuição ESTIMADA = receita bruta paga − custo estimado do fornecedor (não é lucro contábil). */
+export function contributionMargin(grossCents: number | null, creditsUsed: number | null, unitCostCents: number | null) {
+  if (grossCents === null || creditsUsed === null || unitCostCents === null) return null;
+  const costCents = creditsUsed * unitCostCents;
+  return { costCents, marginCents: grossCents - costCents, marginPct: grossCents > 0 ? (grossCents - costCents) / grossCents : null };
+}
+
+export const ALERT_THRESHOLDS = [50, 70, 85, 95, 100] as const;
+
+/** Maior limiar (50/70/85/95/100%) já atingido pelo consumo; null abaixo de 50% ou sem dados. */
+export function creditAlertLevel(used: number | null, total: number | null): number | null {
+  if (used === null || !total || total <= 0) return null;
+  const pct = (used / total) * 100;
+  let level: number | null = null;
+  for (const threshold of ALERT_THRESHOLDS) if (pct >= threshold) level = threshold;
+  return level;
+}
+
+export async function getTokenUsage(since: Date) {
+  try {
+    const rows = (await sql`
+      SELECT COALESCE(sum(quantity) FILTER (WHERE unit = 'token' AND status = 'ok'), 0) AS tokens,
+             count(*) FILTER (WHERE status = 'ok') AS calls_ok,
+             count(*) FILTER (WHERE status = 'error') AS calls_error
+      FROM provider_usage_events WHERE provider = 'openai' AND occurred_at >= ${since.toISOString()}
+    `) as Record<string, unknown>[];
+    const r = rows[0] ?? {};
+    return { tokens: num(r.tokens), callsOk: num(r.calls_ok), callsError: num(r.calls_error) };
+  } catch {
+    return null;
+  }
+}
+
+export type AdminUserRow = { id: string; name: string; email: string; isActive: boolean; emailVerified: boolean; createdAt: string; lastLoginAt: string | null; isPlatformAdmin: boolean };
+
+/** Lista global de usuários. Nunca seleciona password_hash nem tokens. Paginação e busca parametrizadas. */
+export async function listUsers(options: { query?: string; page?: number; pageSize?: number }): Promise<{ rows: AdminUserRow[]; total: number } | null> {
+  const pageSize = Math.min(Math.max(options.pageSize ?? 25, 1), 100);
+  const page = Math.min(Math.max(options.page ?? 1, 1), 10_000);
+  const like = options.query ? `%${options.query.replace(/[\\%_]/g, (c) => `\\${c}`).slice(0, 80)}%` : null;
+  try {
+    // O total vem de uma consulta própria: não depende de a página pedida ter linhas.
+    const totalRows = (await sql`SELECT count(*) AS n FROM users u WHERE (${like}::text IS NULL OR u.email ILIKE ${like} OR u.name ILIKE ${like})`) as Record<string, unknown>[];
+    const rows = (await sql`
+      SELECT u.id, u.name, u.email, u.is_active, u.email_verified, u.created_at, u.last_login_at,
+             EXISTS (SELECT 1 FROM platform_admins pa WHERE pa.user_id = u.id AND pa.revoked_at IS NULL) AS is_platform_admin
+      FROM users u
+      WHERE (${like}::text IS NULL OR u.email ILIKE ${like} OR u.name ILIKE ${like})
+      ORDER BY u.created_at DESC
+      LIMIT ${pageSize} OFFSET ${(page - 1) * pageSize}
+    `) as Record<string, unknown>[];
+    return {
+      total: num(totalRows[0]?.n),
+      rows: rows.map((r) => ({
+        id: String(r.id), name: String(r.name ?? ""), email: String(r.email ?? ""), isActive: r.is_active === true, emailVerified: r.email_verified === true,
+        createdAt: new Date(String(r.created_at)).toISOString(), lastLoginAt: r.last_login_at ? new Date(String(r.last_login_at)).toISOString() : null,
+        isPlatformAdmin: r.is_platform_admin === true
+      }))
+    };
+  } catch {
+    return null;
+  }
+}
+
+/** Integrações: informa SOMENTE se a variável está configurada (nunca o valor) e não faz chamadas externas. */
+export function getIntegrationReadiness(env: Record<string, string | undefined> = process.env) {
+  const has = (name: string) => Boolean(env[name] && env[name]!.trim());
+  return [
+    { name: "Consulta empresarial (fornecedor de dados)", configured: has("CASA_DOS_DADOS_API_KEY"), note: "A API não informa saldo; o consumo é registrado localmente." },
+    { name: "Banco de dados (Neon)", configured: has("DATABASE_URL"), note: "Monitoramento de consumo exige token da API do Neon (não configurado)." },
+    { name: "Pagamentos (Stripe)", configured: has("STRIPE_SECRET_KEY") && has("STRIPE_WEBHOOK_SECRET"), note: "Receita lida dos pedidos locais; taxas e reembolsos exigiriam a API do Stripe." },
+    { name: "IA (OpenAI)", configured: has("OPENAI_API_KEY"), note: "Tokens registrados a partir da resposta do modelo." },
+    { name: "Hospedagem (Vercel)", configured: has("VERCEL_API_TOKEN"), note: "Monitoramento exige token da API da Vercel (não configurado)." }
+  ];
+}

@@ -6,6 +6,9 @@ import { usePathname } from "next/navigation";
 const items = [
   { href: "/admin", label: "Visão geral", exact: true },
   { href: "/admin/consumo", label: "Consumo e custos" },
+  { href: "/admin/financeiro", label: "Financeiro" },
+  { href: "/admin/usuarios", label: "Usuários" },
+  { href: "/admin/integracoes", label: "Integrações" },
   { href: "/admin/auditoria", label: "Auditoria" }
 ];
 
