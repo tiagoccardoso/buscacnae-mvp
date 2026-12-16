@@ -131,6 +131,23 @@ describe("registro de consumo", () => {
     assert.equal(row.duration_ms, 120);
     assert.deepEqual(Object.keys(row).filter((k) => /key|token|payload|cnpj/i.test(k) && k !== "idempotency_key"), []);
   });
+  test("tabela ausente (produção sem migração): pausa o registro e não repete a viagem ao banco", async () => {
+    const { resetUsagePauseForTests, isMissingRelationError } = await import("../lib/usage/record.ts");
+    assert.equal(isMissingRelationError({ code: "42P01" }), true);
+    assert.equal(isMissingRelationError(new Error('relation "provider_usage_events" does not exist')), true);
+    assert.equal(isMissingRelationError(new Error("outro erro")), false);
+    let attempts = 0;
+    setQueryExecutorForTests({ async query() { attempts += 1; throw Object.assign(new Error("relation does not exist"), { code: "42P01" }); }, async transaction() { return []; } });
+    resetUsagePauseForTests();
+    await recordProviderUsage({ provider: "casadosdados", operation: "search", status: "ok" });
+    await recordProviderUsage({ provider: "casadosdados", operation: "search", status: "ok" });
+    assert.equal(attempts, 1, "a segunda chamada não vai ao banco");
+    resetUsagePauseForTests();
+    setQueryExecutorForTests({
+      async query(text, params) { return (await db.query<Record<string, unknown>>(text, params as unknown[])).rows; },
+      async transaction() { return []; }
+    });
+  });
   test("falha do banco nunca derruba a operação", async () => {
     setQueryExecutorForTests({ async query() { throw new Error("x"); }, async transaction() { return []; } });
     await assert.doesNotReject(() => recordProviderUsage({ provider: "casadosdados", operation: "search", status: "ok" }));

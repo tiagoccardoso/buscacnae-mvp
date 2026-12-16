@@ -113,25 +113,42 @@ function sleep(ms: number, signal?: AbortSignal | null) {
 }
 
 /**
- * Retry conservador: somente erros transitórios, no máximo 2 novas tentativas.
- * - 429: só tenta novamente se a API informar Retry-After curto; caso contrário falha rápido
- *   (insistir aumentaria o bloqueio).
- * - 502/503/504, erro de rede e timeout: backoff exponencial com jitter.
+ * Retry mínimo, porque estas rotas consomem créditos:
+ * - 429: sem nova tentativa por padrão (a regra de cobrança não está confirmada). Com CASA_DOS_DADOS_RETRY_429=true,
+ *   UMA nova tentativa, só com Retry-After curto informado pela API.
+ * - Timeout, erro de rede e 5xx NÃO são repetidos: a requisição pode ter sido processada (e cobrada) sem que a
+ *   resposta chegasse; repetir arriscaria cobrança em dobro. A falha é devolvida e o usuário/ fluxo decide.
  */
 function computeRetryDelay(error: CasaDosDadosError, attempt: number): number | null {
-  if (error.kind === "rate_limit") {
+  // Não há confirmação de que um 429 não é cobrado: o retry é opt-in (CASA_DOS_DADOS_RETRY_429=true).
+  if (error.kind === "rate_limit" && process.env.CASA_DOS_DADOS_RETRY_429 === "true") {
     if (attempt >= 1 || error.retryAfterMs === null || error.retryAfterMs > MAX_RETRY_DELAY_MS) return null;
     return Math.max(250, error.retryAfterMs);
   }
+  return null;
+}
 
-  const transientStatus = error.status === 502 || error.status === 503 || error.status === 504;
-  const retryable = error.kind === "network" || (error.kind === "unavailable" && transientStatus) || error.kind === "timeout";
-  const maxAttempts = error.kind === "timeout" ? 1 : 2;
-  if (!retryable || attempt >= maxAttempts) return null;
+// Circuit breaker por instância: falhas de infraestrutura seguidas abrem o circuito por um curto período,
+// evitando disparar requisições (possivelmente cobradas) contra um fornecedor que não está respondendo.
+const BREAKER_FAILURE_THRESHOLD = 5;
+const BREAKER_WINDOW_MS = 60_000;
+const BREAKER_OPEN_MS = 30_000;
+const breaker = { failures: [] as number[], openUntil: 0 };
 
-  const backoff = BASE_RETRY_DELAY_MS * 2 ** attempt + Math.floor(Math.random() * 250);
-  const hinted = error.retryAfterMs ?? 0;
-  return Math.min(MAX_RETRY_DELAY_MS, Math.max(backoff, hinted));
+export function resetCasaDosDadosBreakerForTests() {
+  breaker.failures = [];
+  breaker.openUntil = 0;
+}
+
+function breakerRecordSuccess() {
+  breaker.failures = [];
+}
+
+function breakerRecordFailure(error: CasaDosDadosError) {
+  if (error.kind !== "timeout" && error.kind !== "network" && error.kind !== "unavailable") return;
+  const now = Date.now();
+  breaker.failures = [...breaker.failures.filter((at) => now - at < BREAKER_WINDOW_MS), now];
+  if (breaker.failures.length >= BREAKER_FAILURE_THRESHOLD) breaker.openUntil = now + BREAKER_OPEN_MS;
 }
 
 function logCasaDosDadosFailure(context: string, error: CasaDosDadosError, attempt: number, willRetry: boolean) {
@@ -231,11 +248,26 @@ async function requestCasaDosDados(
   }
 
   const operation = operationFromPath(path, method);
+  if (Date.now() < breaker.openUntil) {
+    // Nenhuma requisição é enviada ao fornecedor (e, portanto, nenhum crédito é arriscado).
+    throw new CasaDosDadosError("unavailable", "Consulta temporariamente suspensa após falhas consecutivas.");
+  }
   for (let attempt = 0; ; attempt += 1) {
     const startedAt = Date.now();
     try {
       const result = await performCasaDosDadosRequest(path, method, body, apiKey, signal);
-      await recordProviderUsage({ provider: "casadosdados", operation, status: "ok", attempt, durationMs: Date.now() - startedAt });
+      breakerRecordSuccess();
+      // O plano cobra por REGISTRO: pesquisa = registros retornados (vazio = 0); detalhe = 1 consulta.
+      const isSearch = operation === "search";
+      await recordProviderUsage({
+        provider: "casadosdados",
+        operation,
+        status: "ok",
+        attempt,
+        durationMs: Date.now() - startedAt,
+        quantity: isSearch ? extractCasaDosDadosRows(result).length : 1,
+        unit: isSearch ? "row" : "request"
+      });
       return result;
     } catch (error) {
       const normalized = isCasaDosDadosError(error)
@@ -246,11 +278,13 @@ async function requestCasaDosDados(
         provider: "casadosdados",
         operation,
         status: normalized.kind === "aborted" ? "aborted" : "error",
+        quantity: 0, // erro/abortado não consome crédito (informado pelo usuário)
         attempt,
         httpStatus: normalized.status ?? null,
         durationMs: Date.now() - startedAt
       });
       if (normalized.kind === "aborted") throw normalized;
+      breakerRecordFailure(normalized);
       const delay = computeRetryDelay(normalized, attempt);
       logCasaDosDadosFailure(context, normalized, attempt, delay !== null);
       if (delay === null) throw normalized;
@@ -800,8 +834,8 @@ function writeDetailCache(cnpj: string, value: CasaDosDadosDetail) {
   detailCache.set(cnpj, { expiresAt: Date.now() + DETAIL_CACHE_TTL_MS, value });
 }
 
-async function loadCasaDosDadosCompanyByCnpj(normalizedCnpj: string): Promise<CasaDosDadosDetail> {
-  const rawPayload = await requestCasaDosDados(`${CASA_DOS_DADOS_DETAIL_PATH}/${normalizedCnpj}`, "GET", undefined, "detalhe");
+async function loadCasaDosDadosCompanyByCnpj(normalizedCnpj: string, signal?: AbortSignal | null): Promise<CasaDosDadosDetail> {
+  const rawPayload = await requestCasaDosDados(`${CASA_DOS_DADOS_DETAIL_PATH}/${normalizedCnpj}`, "GET", undefined, "detalhe", signal);
   const raw = rawPayload && typeof rawPayload === "object" && !Array.isArray(rawPayload)
     ? rawPayload as Record<string, unknown>
     : { data: rawPayload };
@@ -821,7 +855,7 @@ export function buildCasaDosDadosDetail(raw: Record<string, unknown>, fetchedAt:
   };
 }
 
-export async function fetchCasaDosDadosCompanyByCnpj(cnpj: string): Promise<CasaDosDadosDetail> {
+export async function fetchCasaDosDadosCompanyByCnpj(cnpj: string, options: { signal?: AbortSignal | null } = {}): Promise<CasaDosDadosDetail> {
   const normalizedCnpj = normalizeCnpj(cnpj);
   if (normalizedCnpj.length !== 14) {
     throw new CasaDosDadosError("invalid_request", "CNPJ inválido para consulta detalhada.");
@@ -839,7 +873,7 @@ export async function fetchCasaDosDadosCompanyByCnpj(cnpj: string): Promise<Casa
     return pending;
   }
 
-  const request = loadCasaDosDadosCompanyByCnpj(normalizedCnpj)
+  const request = loadCasaDosDadosCompanyByCnpj(normalizedCnpj, options.signal)
     .then((value) => {
       writeDetailCache(normalizedCnpj, value);
       return value;
@@ -903,7 +937,7 @@ export async function enrichWithCasaDosDadosDetails(rows: NormalizedEstablishmen
 
     summary.attempted += 1;
     try {
-      const detail = await fetchCasaDosDadosCompanyByCnpj(current.cnpj);
+      const detail = await fetchCasaDosDadosCompanyByCnpj(current.cnpj, { signal: options.signal });
       summary.succeeded += 1;
       return mergeCasaDosDadosEstablishment(current, detail.normalized, detail.raw, detail.fetchedAt ?? null);
     } catch (error) {
@@ -1078,4 +1112,42 @@ export async function searchWithCasaDosDados(
     detailRequests: enrichment.summary.attempted,
     detailReused: enrichment.summary.reused
   };
+}
+
+/**
+ * Uma única página da pesquisa (para contagem com limite 1 e aquisição paginada). Cada registro devolvido é cobrado
+ * pelo plano; por isso o chamador define `limit` com o mínimo necessário.
+ */
+export async function fetchCasaDosDadosPage(
+  input: DiscoverySearchInput,
+  page: number,
+  limit: number,
+  options: { signal?: AbortSignal | null } = {}
+): Promise<{ total: number | null; cnpjs: string[]; rows: number; items: Array<Record<string, unknown> | null> }> {
+  const body = buildCasaDosDadosSearchBody(input);
+  const safeLimit = Math.min(Math.max(1, Math.trunc(limit)), CASA_DOS_DADOS_MAX_PAGE_SIZE);
+  const raw = await requestCasaDosDados(
+    CASA_DOS_DADOS_SEARCH_PATH,
+    "POST",
+    { ...body, pagina: Math.max(1, Math.trunc(page)), limite: safeLimit },
+    "pesquisa",
+    options.signal
+  );
+  const items = extractCasaDosDadosRows(raw);
+  const cnpjs: string[] = [];
+  const delivered: Array<Record<string, unknown> | null> = [];
+  for (const item of items) {
+    const cnpj = extractCasaDosDadosCnpj(item);
+    if (!cnpj) continue;
+    cnpjs.push(cnpj);
+    // Só campos de entrega (sem o payload bruto do fornecedor).
+    const n = normalizeCasaDosDadosEstablishment(item);
+    delivered.push(n ? {
+      cnpj, companyName: n.companyName, tradeName: n.tradeName ?? null, registrationStatus: n.registrationStatus ?? null,
+      openedAt: n.openedAt ?? null, primaryCnaeCode: n.primaryCnaeCode ?? null, primaryCnaeDescription: n.primaryCnaeDescription ?? null,
+      companySize: n.companySize ?? null, stateCode: n.stateCode ?? null, cityName: n.cityName ?? null, neighborhood: n.neighborhood ?? null,
+      cep: n.cep ?? null, addressLine: n.addressLine ?? null, addressNumber: n.addressNumber ?? null, phone: n.phone ?? null, email: n.email ?? null
+    } : null);
+  }
+  return { total: extractCasaDosDadosTotal(raw), cnpjs, rows: items.length, items: delivered };
 }

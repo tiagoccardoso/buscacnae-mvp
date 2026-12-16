@@ -32,6 +32,7 @@ function json(payload: unknown, status = 200, headers: Record<string, string> = 
 };
 
 const mod = await import("../lib/discovery/providers/casadosdados.ts");
+const { resetCasaDosDadosBreakerForTests } = mod;
 const { searchWithCasaDosDados, fetchCasaDosDadosCompanyByCnpj, buildCasaDosDadosSearchBody, resolveCasaDosDadosPaging, isCasaDosDadosError } = mod;
 const svc = await import("../lib/discovery/service.ts");
 
@@ -43,7 +44,7 @@ function row(extra: Record<string, unknown> = {}) {
 }
 const detailOk = (call: Call) => json({ cnpj: call.url.split("/").pop(), contato_email: [{ email: "a@b.com" }], contato_telefonico: [{ completo: "11987654321" }] });
 
-beforeEach(() => { calls = []; process.env.DISCOVERY_PAGE_SIZE = "50"; delete process.env.DISCOVERY_MAX_RESULTS; });
+beforeEach(() => { calls = []; resetCasaDosDadosBreakerForTests(); process.env.DISCOVERY_PAGE_SIZE = "50"; delete process.env.DISCOVERY_MAX_RESULTS; });
 
 test("1. somente CNAE: corpo com CNAE normalizado e sem filtros vazios", () => {
   const body = buildCasaDosDadosSearchBody(base);
@@ -133,10 +134,27 @@ test("9. troca de filtros gera chave de cache diferente; mesma busca gera a mesm
   assert.notEqual(a, c);
 });
 
-test("10. API indisponível (503): 2 retries e erro 'unavailable'", async () => {
+test("10. API indisponível (503): SEM retry (pode ter sido cobrada) e erro 'unavailable'", async () => {
   handler = () => new Response("boom interno", { status: 503 });
   await assert.rejects(searchWithCasaDosDados(base), (e: any) => e.kind === "unavailable" && !String(e.message).includes("boom"));
-  assert.equal(calls.length, 3);
+  assert.equal(calls.length, 1);
+});
+
+test("circuit breaker: após falhas consecutivas deixa de enviar requisições ao fornecedor", async () => {
+  handler = () => new Response("", { status: 503 });
+  for (let i = 0; i < 5; i += 1) await assert.rejects(searchWithCasaDosDados(base), (e: any) => e.kind === "unavailable");
+  assert.equal(calls.length, 5);
+  await assert.rejects(searchWithCasaDosDados(base), (e: any) => e.kind === "unavailable" && /suspensa/.test(e.message));
+  assert.equal(calls.length, 5, "circuito aberto: nenhuma nova requisição");
+});
+
+test("sucesso zera a contagem de falhas do circuit breaker", async () => {
+  handler = () => new Response("", { status: 503 });
+  for (let i = 0; i < 4; i += 1) await assert.rejects(searchWithCasaDosDados(base));
+  handler = () => json({ total: 0, cnpjs: [] });
+  await searchWithCasaDosDados(base);
+  handler = () => new Response("", { status: 503 });
+  for (let i = 0; i < 4; i += 1) await assert.rejects(searchWithCasaDosDados(base), (e: any) => !/suspensa/.test(e.message));
 });
 
 test("401: sem retry, erro 'auth'", async () => {
@@ -145,10 +163,10 @@ test("401: sem retry, erro 'auth'", async () => {
   assert.equal(calls.length, 1);
 });
 
-test("11. timeout: aborta e faz no máximo 1 nova tentativa", async () => {
+test("11. timeout: aborta e NÃO repete (a requisição pode ter sido processada)", async () => {
   handler = () => new Promise<Response>(() => {});
   await assert.rejects(searchWithCasaDosDados(base), (e: any) => e.kind === "timeout");
-  assert.equal(calls.length, 2);
+  assert.equal(calls.length, 1);
 });
 
 test("12a. 429 sem Retry-After: falha imediata sem retry", async () => {
@@ -157,11 +175,36 @@ test("12a. 429 sem Retry-After: falha imediata sem retry", async () => {
   assert.equal(calls.length, 1);
 });
 
-test("12b. 429 com Retry-After curto: uma única nova tentativa", async () => {
+test("12b. 429 com Retry-After curto: SEM nova tentativa por padrão (cobrança do 429 não confirmada)", async () => {
   handler = (_c, i) => i === 0 ? new Response("", { status: 429, headers: { "retry-after": "0" } }) : json({ total: 0, cnpjs: [] });
-  const out = await searchWithCasaDosDados(base);
-  assert.equal(calls.length, 2);
-  assert.equal(out.normalized.length, 0);
+  await assert.rejects(searchWithCasaDosDados(base), (e: any) => e.kind === "rate_limit");
+  assert.equal(calls.length, 1);
+});
+
+test("12b2. 429 com Retry-After curto: uma única nova tentativa SOMENTE com CASA_DOS_DADOS_RETRY_429=true", async () => {
+  process.env.CASA_DOS_DADOS_RETRY_429 = "true";
+  try {
+    handler = (_c, i) => i === 0 ? new Response("", { status: 429, headers: { "retry-after": "0" } }) : json({ total: 0, cnpjs: [] });
+    const out = await searchWithCasaDosDados(base);
+    assert.equal(calls.length, 2);
+    assert.equal(out.normalized.length, 0);
+  } finally {
+    delete process.env.CASA_DOS_DADOS_RETRY_429;
+  }
+});
+
+test("cancelamento durante consultas de detalhe em andamento: o sinal chega às requisições", async () => {
+  process.env.DISCOVERY_PAGE_SIZE = "4";
+  const controller = new AbortController();
+  let detailStarted = 0;
+  handler = (call) => {
+    if (call.method === "POST") return json({ total: 4, cnpjs: [row(), row(), row(), row()] });
+    detailStarted += 1;
+    if (detailStarted === 2) controller.abort();
+    return new Promise<Response>(() => {});
+  };
+  await assert.rejects(searchWithCasaDosDados(base, { signal: controller.signal }), isAborted);
+  assert.ok(detailStarted >= 2 && detailStarted <= 4);
 });
 
 test("12c. 429 na consulta detalhada interrompe as demais (circuit breaker) sem derrubar a busca", async () => {
@@ -267,11 +310,11 @@ test("cancelamento: requisição em andamento é abortada e não é repetida", a
   assert.ok(Date.now() - started < 900, "não pode esperar o timeout");
 });
 
-test("cancelamento: interrompe o backoff de retry (503) sem nova tentativa", async () => {
+test("cancelamento: interrompe a requisição em andamento sem nova tentativa", async () => {
   const controller = new AbortController();
   handler = () => {
     setTimeout(() => controller.abort(), 5);
-    return new Response("", { status: 503 });
+    return new Promise<Response>(() => {});
   };
   await assert.rejects(searchWithCasaDosDados(base, { signal: controller.signal }), isAborted);
   assert.equal(calls.length, 1);

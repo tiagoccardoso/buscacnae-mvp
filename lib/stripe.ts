@@ -21,7 +21,8 @@ export async function createOneTimeCheckoutSession({
   customerEmail,
   productName,
   productDescription,
-  metadata
+  metadata,
+  idempotencyKey
 }: {
   customerId?: string | null;
   amountCents: number;
@@ -34,6 +35,7 @@ export async function createOneTimeCheckoutSession({
   productName?: string;
   productDescription?: string;
   metadata?: Record<string, string>;
+  idempotencyKey?: string;
 }) {
   const stripe = getStripeClient();
 
@@ -63,5 +65,5 @@ export async function createOneTimeCheckoutSession({
     },
     success_url: successUrl,
     cancel_url: cancelUrl
-  });
+  }, idempotencyKey ? { idempotencyKey } : undefined);
 }

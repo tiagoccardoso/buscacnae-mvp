@@ -37,6 +37,7 @@ CREATE TABLE IF NOT EXISTS provider_usage_events (
   operation TEXT NOT NULL CHECK (length(operation) <= 60),   -- ex.: search, detail, cache_hit_search, cache_hit_detail
   profile_id UUID,
   feature TEXT CHECK (feature IS NULL OR length(feature) <= 60),
+  reason TEXT CHECK (reason IS NULL OR length(reason) <= 60),                 -- motivo da consulta externa
   search_id TEXT,
   order_id TEXT,
   status TEXT NOT NULL CHECK (status IN ('ok', 'error', 'cache_hit', 'aborted')),

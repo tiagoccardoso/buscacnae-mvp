@@ -1,9 +1,10 @@
 import { headers } from "next/headers";
-import { NextResponse } from "next/server";
+import { NextResponse, after } from "next/server";
 import Stripe from "stripe";
 import { getStripeWebhookSecret } from "@/lib/env";
 import { getStripeClient } from "@/lib/stripe";
 import { handleStripeWebhook } from "@/lib/billing";
+import { handleAcquisitionStripeEvent } from "@/lib/acquisition/service";
 
 export const runtime = "nodejs";
 
@@ -27,6 +28,10 @@ export async function POST(request: Request) {
   }
 
   try {
+    // Pedidos do fluxo novo (cotação → pagamento → aquisição) têm tratamento próprio e idempotente.
+    if (await handleAcquisitionStripeEvent(event as never, (task) => after(task))) {
+      return NextResponse.json({ received: true });
+    }
     await handleStripeWebhook(event);
   } catch (error) {
     const message = error instanceof Error ? error.message : "Webhook processing error";

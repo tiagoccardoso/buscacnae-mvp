@@ -6,6 +6,8 @@ import { getCurrentUser } from "@/lib/auth/server";
 import { createDbClient } from "@/lib/db-client";
 import { getSearchFilterDefaults, getSearchFilterDefaultsFromQuickSearch } from "@/lib/search-filter-defaults";
 import { runSearchAction } from "./server-actions";
+import { createQuoteAction } from "../cotacao/actions";
+import { isAcquisitionFlowEnabled } from "@/lib/acquisition/service";
 
 type SearchPageProps = {
   searchParams?: Promise<Record<string, string | string[] | undefined>>;
@@ -55,6 +57,8 @@ export default async function SearchPage({ searchParams }: SearchPageProps) {
     };
   }
 
+  const quoteFlow = isAcquisitionFlowEnabled() && resultView === "lista";
+
   return (
     <section className="section" aria-labelledby="dashboard-search-title">
       <SectionHeader
@@ -71,7 +75,7 @@ export default async function SearchPage({ searchParams }: SearchPageProps) {
         <CompanyOmnibox />
 
         <form
-          action={runSearchAction}
+          action={quoteFlow ? createQuoteAction : runSearchAction}
           className="search-form"
           data-analytics-event="search_started"
           data-analytics-label="Dashboard search form"
@@ -81,7 +85,7 @@ export default async function SearchPage({ searchParams }: SearchPageProps) {
           <SearchFilterBuilder {...reuseDefaults} />
 
           <div className="search-submit">
-            <SearchSubmitButton idleLabel="Ver volume e preço da busca" pendingLabel="Buscando volume e preço..." />
+            <SearchSubmitButton idleLabel={quoteFlow ? "Ver orçamento" : "Ver volume e preço da busca"} pendingLabel={quoteFlow ? "Calculando orçamento..." : "Buscando volume e preço..."} />
             <p className="footnote">
               {resultView === "mapa"
                 ? "O resultado fica salvo no dashboard e abre direto no Mapa Empresarial; a mesma busca continua disponível em lista."
