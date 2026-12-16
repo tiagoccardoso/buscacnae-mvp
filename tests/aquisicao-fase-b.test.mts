@@ -2,6 +2,7 @@ import { after, before, describe, test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { randomUUID } from "node:crypto";
 import { PGlite } from "@electric-sql/pglite";
 import { pgcrypto } from "@electric-sql/pglite/contrib/pgcrypto";
 
@@ -94,8 +95,10 @@ describe("pedido", () => {
 
 async function newPaidOrder(quantity: number, available: number, category: "basic" | "phone" = "basic") {
   const p = fakeProvider({ basic: available, phone: available, email: available, complete: available });
-  const q = await core.createQuote({ profileId: USER, filters: { ...FILTERS, cnae: String(Math.random()).slice(2, 9) }, provider: p, ttlHours: 24 });
-  const order = await core.createOrderFromQuote({ profileId: USER, quoteId: q.id, category, quantity });
+  const buyer = randomUUID(); // um cliente por pedido: o limite de pendentes é por cliente
+  await db.query(`INSERT INTO users (id, email) VALUES ($1, $2)`, [buyer, `${buyer}@x.test`]);
+  const q = await core.createQuote({ profileId: buyer, filters: { ...FILTERS, cnae: String(Math.random()).slice(2, 9) }, provider: p, ttlHours: 24 });
+  const order = await core.createOrderFromQuote({ profileId: buyer, quoteId: q.id, category, quantity });
   const evt = { eventId: `evt_${order.id}`, eventType: "checkout.session.completed", orderId: order.id, checkoutSessionId: `cs_${order.id}`,
     paymentIntentId: `pi_${order.id}`, amountTotalCents: order.amount_cents, currency: "BRL", paymentStatus: "paid" };
   return { order, evt };
@@ -363,5 +366,62 @@ describe("reembolsos pendentes e reserva", () => {
     const r = Number((await db.query<{ n: number }>(`SELECT SUM(credits_reserved) AS n FROM credit_reservations WHERE cycle_key = '2099-03'`)).rows[0].n);
     assert.equal(s, 150);
     assert.equal(r, 150);
+  });
+});
+
+describe("dados de entrega", () => {
+  test("a aquisição guarda os dados da linha por CNPJ, alinhados", async () => {
+    const { order, evt } = await newPaidOrder(50, 200, "phone");
+    await core.confirmOrderPaid(evt);
+    const base = fakeProvider({ phone: 200 });
+    const withItems = { async fetchPage(...a: Parameters<typeof base.fetchPage>) {
+      const r = await base.fetchPage(...a);
+      return { ...r, items: r.cnpjs.map((c) => ({ cnpj: c, companyName: `Empresa ${c.slice(-4)}`, phone: "41999990000" })) };
+    } };
+    const r = await core.runAcquisitionStep({ orderId: order.id, provider: withItems });
+    assert.equal(r.status, "completed");
+    const rows = (await db.query<{ cnpj: string; row_data: { companyName: string } }>(`SELECT cnpj, row_data FROM acquisition_order_items WHERE order_id = $1`, [order.id])).rows;
+    assert.equal(rows.length, 50);
+    assert.ok(rows.every((x) => x.row_data.companyName === `Empresa ${x.cnpj.slice(-4)}`));
+  });
+});
+
+describe("achados da revisão das telas", () => {
+  test("pago depois de cancelado vira divergência (reembolsa) e não adquire nada", async () => {
+    const { order, evt } = await newPaidOrder(20, 100);
+    await db.query(`UPDATE acquisition_orders SET status = 'failed', last_error = 'Cancelado pelo cliente.' WHERE id = $1`, [order.id]);
+    assert.equal(await core.confirmOrderPaid(evt), "mismatch");
+    const row = (await db.query<{ status: string; paid_at: string | null }>(`SELECT status, paid_at FROM acquisition_orders WHERE id = $1`, [order.id])).rows[0];
+    assert.equal(row.status, "failed");
+    assert.equal(row.paid_at, null);
+  });
+  test("reenvio do mesmo pedido reaproveita o pendente; limite de pedidos pendentes", async () => {
+    const other = "44444444-4444-4444-4444-444444444444";
+    await db.exec(`INSERT INTO users (id, email) VALUES ('${other}', 'd@x.test')`);
+    const p = fakeProvider({ basic: 500, phone: 500, email: 500, complete: 500 });
+    const q = await core.createQuote({ profileId: other, filters: { cnae: "8888881" }, provider: p, ttlHours: 24 });
+    const a = await core.createOrderFromQuote({ profileId: other, quoteId: q.id, category: "basic", quantity: 100 });
+    const b = await core.createOrderFromQuote({ profileId: other, quoteId: q.id, category: "basic", quantity: 100 });
+    assert.equal(a.id, b.id, "mesmo pedido, sem segundo checkout");
+    for (const quantity of [101, 102, 103, 104]) await core.createOrderFromQuote({ profileId: other, quoteId: q.id, category: "basic", quantity });
+    await assert.rejects(core.createOrderFromQuote({ profileId: other, quoteId: q.id, category: "basic", quantity: 105 }), (e: any) => e.code === "rate_limited");
+  });
+  test("teto de quantidade por pedido no servidor", async () => {
+    const p = fakeProvider({ basic: 90000, phone: 90000, email: 90000, complete: 90000 });
+    const q = await core.createQuote({ profileId: USER, filters: { cnae: "7777771" }, provider: p, ttlHours: 24 });
+    await assert.rejects(core.createOrderFromQuote({ profileId: USER, quoteId: q.id, category: "basic", quantity: 20001 }), (e: any) => e.code === "invalid_quantity");
+  });
+  test("pedido Base não persiste telefone/e-mail não comprados", async () => {
+    const { order, evt } = await newPaidOrder(50, 200, "basic");
+    await core.confirmOrderPaid(evt);
+    const base = fakeProvider({ basic: 200 });
+    const withItems = { async fetchPage(...a: Parameters<typeof base.fetchPage>) {
+      const r = await base.fetchPage(...a);
+      return { ...r, items: r.cnpjs.map((c) => ({ cnpj: c, companyName: "X", phone: "41999990000", email: "a@b.com" })) };
+    } };
+    await core.runAcquisitionStep({ orderId: order.id, provider: withItems });
+    const rows = (await db.query<{ row_data: Record<string, unknown> }>(`SELECT row_data FROM acquisition_order_items WHERE order_id = $1`, [order.id])).rows;
+    assert.equal(rows.length, 50);
+    assert.ok(rows.every((r) => r.row_data.companyName === "X" && !("phone" in r.row_data) && !("email" in r.row_data)));
   });
 });

@@ -54,6 +54,7 @@ CREATE INDEX IF NOT EXISTS acquisition_orders_pending_idx ON acquisition_orders 
 CREATE TABLE IF NOT EXISTS acquisition_order_items (
   order_id UUID NOT NULL REFERENCES acquisition_orders(id) ON DELETE CASCADE,
   cnpj TEXT NOT NULL,
+  row_data JSONB, -- dados da linha da pesquisa (entrega/CSV); sem payload bruto do fornecedor
   acquired_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   PRIMARY KEY (order_id, cnpj)
 );

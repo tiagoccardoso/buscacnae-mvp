@@ -1123,7 +1123,7 @@ export async function fetchCasaDosDadosPage(
   page: number,
   limit: number,
   options: { signal?: AbortSignal | null } = {}
-): Promise<{ total: number | null; cnpjs: string[]; rows: number }> {
+): Promise<{ total: number | null; cnpjs: string[]; rows: number; items: Array<Record<string, unknown> | null> }> {
   const body = buildCasaDosDadosSearchBody(input);
   const safeLimit = Math.min(Math.max(1, Math.trunc(limit)), CASA_DOS_DADOS_MAX_PAGE_SIZE);
   const raw = await requestCasaDosDados(
@@ -1135,9 +1135,19 @@ export async function fetchCasaDosDadosPage(
   );
   const items = extractCasaDosDadosRows(raw);
   const cnpjs: string[] = [];
+  const delivered: Array<Record<string, unknown> | null> = [];
   for (const item of items) {
     const cnpj = extractCasaDosDadosCnpj(item);
-    if (cnpj) cnpjs.push(cnpj);
+    if (!cnpj) continue;
+    cnpjs.push(cnpj);
+    // Só campos de entrega (sem o payload bruto do fornecedor).
+    const n = normalizeCasaDosDadosEstablishment(item);
+    delivered.push(n ? {
+      cnpj, companyName: n.companyName, tradeName: n.tradeName ?? null, registrationStatus: n.registrationStatus ?? null,
+      openedAt: n.openedAt ?? null, primaryCnaeCode: n.primaryCnaeCode ?? null, primaryCnaeDescription: n.primaryCnaeDescription ?? null,
+      companySize: n.companySize ?? null, stateCode: n.stateCode ?? null, cityName: n.cityName ?? null, neighborhood: n.neighborhood ?? null,
+      cep: n.cep ?? null, addressLine: n.addressLine ?? null, addressNumber: n.addressNumber ?? null, phone: n.phone ?? null, email: n.email ?? null
+    } : null);
   }
-  return { total: extractCasaDosDadosTotal(raw), cnpjs, rows: items.length };
+  return { total: extractCasaDosDadosTotal(raw), cnpjs, rows: items.length, items: delivered };
 }

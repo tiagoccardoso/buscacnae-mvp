@@ -33,7 +33,7 @@ export const casaDosDadosAcquisitionProvider: AcquisitionProvider = {
   async fetchPage(filters, category, page, limit) {
     const flags = categoryFilterFlags(category);
     const result = await fetchCasaDosDadosPage({ ...(filters as Record<string, unknown>), ...flags } as never, page, limit);
-    return { total: result.total, cnpjs: result.cnpjs, rows: result.rows };
+    return { total: result.total, cnpjs: result.cnpjs, rows: result.rows, items: result.items };
   }
 };
 
@@ -73,9 +73,9 @@ async function refundViaStripe(orderId: string) {
 }
 
 /** Trabalho do pedido depois do pagamento: um lote de aquisição e, se não entregou tudo, o reembolso proporcional. */
-export async function processPaidOrder(orderId: string) {
+export async function processPaidOrder(orderId: string, options: { maxPagesPerStep?: number } = {}) {
   const step = await runWithUsageContext({ feature: "acquisition", reason: "post_payment_acquisition" }, () =>
-    runAcquisitionStep({ orderId, provider: casaDosDadosAcquisitionProvider, creditLimit: creditLimit() })
+    runAcquisitionStep({ orderId, provider: casaDosDadosAcquisitionProvider, creditLimit: creditLimit(), maxPagesPerStep: options.maxPagesPerStep })
   );
   if (step.status === "partially_fulfilled" || step.status === "failed") await refundViaStripe(orderId);
   return step;

@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { sql } from "@/lib/db";
 import { LEAD_PRICING_TABLE, type LeadPricingTierKey } from "@/lib/lead-pricing";
+import { deliveryColumns, MAX_ORDER_QUANTITY, MAX_PENDING_ORDERS_PER_PROFILE, MIN_CHARGE_CENTS } from "@/lib/acquisition/filters";
 import { acquireProviderLease, releaseProviderLease } from "@/lib/usage/lease";
 
 /**
@@ -50,7 +51,7 @@ export function hashFilters(filters: AcquisitionFilters): string {
 
 export interface AcquisitionProvider {
   /** Página com `limit` registros. `total` é o total do filtro informado pelo fornecedor (se vier). */
-  fetchPage(filters: AcquisitionFilters, category: AcquisitionCategory, page: number, limit: number): Promise<{ total: number | null; cnpjs: string[]; /** linhas devolvidas (o que o plano cobra); padrão: cnpjs.length */ rows?: number }>;
+  fetchPage(filters: AcquisitionFilters, category: AcquisitionCategory, page: number, limit: number): Promise<{ total: number | null; cnpjs: string[]; /** linhas devolvidas (o que o plano cobra); padrão: cnpjs.length */ rows?: number; /** dados de entrega alinhados a `cnpjs` */ items?: Array<Record<string, unknown> | null> }>;
 }
 
 /* ------------------------------ cotação ------------------------------ */
@@ -149,7 +150,6 @@ function toQuote(row: { id: string; counts: QuoteCounts; counts_confirmed: boole
 
 /* ------------------------------ pedido ------------------------------ */
 
-export const MIN_CHARGE_CENTS = 50; // mínimo do Stripe em BRL
 
 export type OrderRow = {
   id: string;
@@ -188,10 +188,23 @@ export async function createOrderFromQuote(input: { profileId: string; quoteId: 
   if (!Number.isInteger(quantity) || quantity < 1 || quantity > available) {
     throw new AcquisitionError("invalid_quantity", "Quantidade acima do disponível nesta categoria.");
   }
+  if (quantity > MAX_ORDER_QUANTITY) {
+    throw new AcquisitionError("invalid_quantity", `Cada pedido pode ter até ${MAX_ORDER_QUANTITY.toLocaleString("pt-BR")} empresas. Faça pedidos em partes.`);
+  }
   const unit = unitAmountCents(input.category);
   const amount = unit * quantity;
   if (amount < MIN_CHARGE_CENTS) throw new AcquisitionError("below_minimum", "Valor abaixo do mínimo de cobrança.");
 
+  // Reenvio/duas abas: reaproveita o pedido pendente idêntico em vez de criar outro checkout.
+  const same = (await sql`
+    SELECT * FROM acquisition_orders WHERE profile_id = ${input.profileId} AND quote_id = ${quote.id} AND category = ${input.category}
+      AND contracted_quantity = ${quantity} AND status = 'pending_payment' ORDER BY created_at DESC LIMIT 1
+  `) as OrderRow[];
+  if (same[0]) return same[0];
+  const pending = (await sql`SELECT count(*)::int AS n FROM acquisition_orders WHERE profile_id = ${input.profileId} AND status = 'pending_payment' AND created_at > NOW() - INTERVAL '1 day'`) as Array<{ n: number }>;
+  if ((pending[0]?.n ?? 0) >= MAX_PENDING_ORDERS_PER_PROFILE) {
+    throw new AcquisitionError("rate_limited", "Você tem pedidos aguardando pagamento. Conclua ou cancele um deles antes de criar outro.");
+  }
   const rows = (await sql`
     INSERT INTO acquisition_orders (profile_id, quote_id, filter_snapshot, category, contracted_quantity, unit_amount_cents, amount_cents, status)
     VALUES (${input.profileId}, ${quote.id}, ${JSON.stringify(quote.filter_snapshot)}::jsonb, ${input.category}, ${quantity}, ${unit}, ${amount}, 'pending_payment')
@@ -237,7 +250,9 @@ export async function confirmOrderPaid(event: PaidEvent): Promise<"paid" | "dupl
   `) as Array<{ ev: number; upd: number }>;
   if ((rows[0]?.ev ?? 0) === 0) return "duplicate"; // evento já processado por completo
   if ((rows[0]?.upd ?? 0) > 0) return "paid";
-  const exists = (await sql`SELECT status FROM acquisition_orders WHERE id = ${event.orderId}`) as Array<{ status: string }>;
+  const exists = (await sql`SELECT status, paid_at FROM acquisition_orders WHERE id = ${event.orderId}`) as Array<{ status: string; paid_at: string | null }>;
+  // Cancelado/expirado e ainda assim pago (nunca confirmado antes) = divergência: nada é adquirido e o valor é devolvido.
+  if (exists[0] && exists[0].status === "failed" && !exists[0].paid_at) return "mismatch";
   // Já avançou (outro evento do mesmo pagamento) = duplicado; valor/moeda divergentes ou pedido inexistente = divergência.
   return exists[0] && exists[0].status !== "pending_payment" ? "duplicate" : "mismatch";
 }
@@ -355,13 +370,18 @@ export async function runAcquisitionStep(input: {
       const rowsReturned = result.rows ?? result.cnpjs.length;
       if (rowsReturned === 0) { exhausted = true; break; }
       const missing = order.contracted_quantity - delivered;
-      const take = result.cnpjs.slice(0, missing);
+      const allowed = new Set(deliveryColumns(order.category).map((column) => column.key));
+      // Persiste só o que a categoria comprada inclui (sem telefone/e-mail não pagos).
+      const take = result.cnpjs.slice(0, missing).map((cnpj, index) => {
+        const item = result.items?.[index];
+        return { cnpj, data: item ? Object.fromEntries(Object.entries(item).filter(([key]) => allowed.has(key))) : null };
+      });
       // Atômico por página e condicionado ao cursor: se outra execução já avançou, nada é gravado.
       const rows = (await sql`
         WITH cur AS (SELECT 1 AS ok FROM acquisition_orders WHERE id = ${order.id} AND next_offset = ${offset}),
         ins AS (
-          INSERT INTO acquisition_order_items (order_id, cnpj)
-          SELECT ${order.id}, unnest(${take}::text[]) FROM cur ON CONFLICT DO NOTHING RETURNING 1
+          INSERT INTO acquisition_order_items (order_id, cnpj, row_data)
+          SELECT ${order.id}, e->>'cnpj', e->'data' FROM cur, jsonb_array_elements(${JSON.stringify(take)}::jsonb) AS e ON CONFLICT DO NOTHING RETURNING 1
         ), cnt AS (SELECT count(*)::int AS n FROM acquisition_order_items WHERE order_id = ${order.id}),
         res AS (
           UPDATE credit_reservations SET credits_used = credits_used + ${rowsReturned} WHERE order_id = ${order.id} AND EXISTS (SELECT 1 FROM cur) RETURNING 1
