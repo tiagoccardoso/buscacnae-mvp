@@ -1,7 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 
 /** Contexto de atribuição do consumo (quem/qual funcionalidade). Fica só no servidor. */
-export type UsageContext = { profileId?: string | null; feature?: string | null; searchId?: string | null; orderId?: string | null };
+export type UsageContext = { profileId?: string | null; feature?: string | null; searchId?: string | null; orderId?: string | null; reason?: string | null };
 
 const storage = new AsyncLocalStorage<UsageContext>();
 

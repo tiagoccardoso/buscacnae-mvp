@@ -1,13 +1,15 @@
+import { acquireProviderLease, releaseProviderLease, type ProviderLease } from "@/lib/usage/lease";
+import { getNumericSetting } from "@/lib/settings/platform-settings";
 import { recordProviderUsage } from "@/lib/usage/record";
-import { runWithUsageContext } from "@/lib/usage/context";
+import { getUsageContext, runWithUsageContext } from "@/lib/usage/context";
 import { createDbClient } from "@/lib/db-client";
 import { hydrateNormalizedEstablishment, normalizeCompanySizeInput, canonicalizeEstablishment, normalizedToPresenterSource, mergeNormalizedEstablishments } from "@/lib/establishment-canonical";
-import { getDiscoveryAutoRefinementThreshold, getDiscoveryCacheTtlHours, getDiscoveryProvider, getMinimumCheckoutAmountCents } from "@/lib/env";
+import { getDiscoveryAutoRefinementThreshold, getDiscoveryProvider, getMinimumCheckoutAmountCents } from "@/lib/env";
 import { DiscoveryProvider, DiscoverySearchInput, DiscoverySearchOutput, NormalizedEstablishment, ServiceResult } from "@/lib/types";
 import { normalizeCode, normalizeCnpj, normalizeText, sha256, toTitleCase } from "@/lib/utils";
 import { buildLeadPricingSummary } from "@/lib/lead-pricing";
 import { cleanNormalizedEstablishment } from "@/lib/data-quality";
-import { isCasaDosDadosAbort, isCasaDosDadosError, resolveCasaDosDadosPaging, searchWithCasaDosDados } from "./providers/casadosdados";
+import { CasaDosDadosError, isCasaDosDadosAbort, isCasaDosDadosError, resolveCasaDosDadosPaging, searchWithCasaDosDados } from "./providers/casadosdados";
 import { ensureSearchAccessOrderForSearch } from "@/lib/billing";
 import { createStoredDetailLookup } from "./detail-store";
 import { insertSearchResults, upsertEstablishments } from "./persistence";
@@ -393,7 +395,7 @@ async function readProviderCache(cacheKey: string): Promise<DiscoverySearchOutpu
 async function writeProviderCache(cacheKey: string, input: DiscoverySearchInput, output: DiscoverySearchOutput) {
   try {
     const now = new Date();
-    const ttlHours = getDiscoveryCacheTtlHours();
+    const ttlHours = await getNumericSetting("cache.search_ttl_hours");
     const ttlMs = output.detailIncomplete
       ? INCOMPLETE_RESULT_CACHE_TTL_MS
       : (Number.isFinite(ttlHours) && ttlHours > 0 ? ttlHours : 24) * 60 * 60 * 1000;
@@ -423,6 +425,30 @@ async function writeProviderCache(cacheKey: string, input: DiscoverySearchInput,
   }
 }
 
+const SEARCH_LEASE_TTL_MS = 180_000;
+const PEER_WAIT_MAX_MS = 45_000;
+const PEER_WAIT_INTERVAL_MS = 1_500;
+
+type PeerWaitResult = { output: DiscoverySearchOutput } | { lease: ProviderLease };
+
+/**
+ * Outra instância já executa a mesma pesquisa: aguarda o resultado no cache. A cada rodada tenta assumir a trava
+ * (se o dono falhou/liberou, quem vencer a disputa atômica consulta o fornecedor). Se a espera acabar com a trava
+ * ainda de outra instância, NÃO consulta em paralelo: falha de forma recuperável.
+ */
+async function waitForPeerSearch(cacheKey: string, signal?: AbortSignal | null): Promise<PeerWaitResult> {
+  const deadline = Date.now() + PEER_WAIT_MAX_MS;
+  while (Date.now() < deadline) {
+    if (signal?.aborted) break;
+    await new Promise((resolve) => setTimeout(resolve, PEER_WAIT_INTERVAL_MS));
+    const cached = await readProviderCache(cacheKey);
+    if (cached) return { output: cached };
+    const lease = await acquireProviderLease(`search:${cacheKey}`, SEARCH_LEASE_TTL_MS);
+    if (lease.acquired || lease.degraded) return { lease };
+  }
+  throw new CasaDosDadosError("unavailable", "Consulta equivalente ainda em andamento em outra instância.");
+}
+
 /**
  * Consulta a Casa dos Dados reaproveitando o cache persistente (provider_cache) e
  * deduplicando buscas idênticas simultâneas (ex.: duplo envio do formulário).
@@ -436,7 +462,7 @@ async function searchCompaniesWithCache(input: DiscoverySearchInput, signal?: Ab
       const shared = await pending;
       // Busca idêntica simultânea consolidada: uma requisição ao fornecedor evitada.
       await recordProviderUsage({ provider: "casadosdados", operation: "search", status: "cache_hit", fromCache: true });
-      return { output: shared, cached: false, cacheKey };
+      return { output: shared, cached: true, cacheKey };
     } catch (error) {
       // A busca compartilhada foi cancelada por outro chamador: esta segue normalmente.
       if (!isCasaDosDadosAbort(error) || signal?.aborted) throw error;
@@ -451,17 +477,34 @@ async function searchCompaniesWithCache(input: DiscoverySearchInput, signal?: Ab
     return { output: cached, cached: true, cacheKey };
   }
 
+  let servedByPeer = false;
   const request = (async () => {
-    // Detalhes (GET /v4/cnpj) já salvos e recentes são reaproveitados do banco.
-    const output = await searchWithCasaDosDados(input, { storedDetails: createStoredDetailLookup(), signal });
-    await writeProviderCache(cacheKey, input, output);
-    return output;
+    // Trava no Neon: entre instâncias, só uma executa a consulta equivalente; as demais aguardam o cache.
+    let lease = await acquireProviderLease(`search:${cacheKey}`, SEARCH_LEASE_TTL_MS);
+    try {
+      if (!lease.acquired && !lease.degraded) {
+        const waited = await waitForPeerSearch(cacheKey, signal);
+        if ("output" in waited) {
+          servedByPeer = true;
+          await recordProviderUsage({ provider: "casadosdados", operation: "search", status: "cache_hit", fromCache: true, reason: "lease_wait" });
+          return waited.output;
+        }
+        lease = waited.lease;
+      }
+      // Detalhes (GET /v4/cnpj) já salvos e recentes são reaproveitados do banco.
+      const output = await searchWithCasaDosDados(input, { storedDetails: createStoredDetailLookup(), signal });
+      await writeProviderCache(cacheKey, input, output);
+      return output;
+    } finally {
+      await releaseProviderLease(lease);
+    }
   })().finally(() => {
     inFlightProviderSearches.delete(cacheKey);
   });
 
   inFlightProviderSearches.set(cacheKey, request);
-  return { output: await request, cached: false, cacheKey };
+  const output = await request;
+  return { output, cached: servedByPeer, cacheKey };
 }
 
 function resolveTotalFound(providerTotalResults: number | null | undefined, dedupedCount: number) {
@@ -545,7 +588,7 @@ export async function prepareSearchOrder(
   input: PrepareSearchOrderInput,
   options: { signal?: AbortSignal | null } = {}
 ): Promise<ServiceResult<{ orderId: string; searchId: string; accessToken: string }>> {
-  return runWithUsageContext({ profileId: input.profileId ?? null, feature: "prepare_order" }, () => prepareSearchOrderInner(input, options));
+  return runWithUsageContext({ profileId: input.profileId ?? null, feature: getUsageContext().feature ?? "prepare_order", reason: "pre_payment_search" }, () => prepareSearchOrderInner(input, options));
 }
 
 async function prepareSearchOrderInner(
@@ -816,7 +859,7 @@ export async function runDiscoverySearch(
   input: DiscoverySearchInput,
   options: { signal?: AbortSignal | null } = {}
 ): Promise<ServiceResult<{ searchId: string }>> {
-  return runWithUsageContext({ profileId: input.profileId ?? null, feature: "search" }, () => runDiscoverySearchInner(input, options));
+  return runWithUsageContext({ profileId: input.profileId ?? null, feature: getUsageContext().feature ?? "search", reason: "search" }, () => runDiscoverySearchInner(input, options));
 }
 
 async function runDiscoverySearchInner(

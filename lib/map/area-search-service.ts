@@ -1,3 +1,4 @@
+import { runWithUsageContext } from "@/lib/usage/context";
 import { createDbClient } from "@/lib/db-client";
 import { prepareSearchOrder } from "@/lib/discovery/service";
 import { getMapAreaSearchMaxCities } from "@/lib/env";
@@ -71,7 +72,7 @@ export async function runAreaSearch(args: {
     return { ok: false, reason: "invalid", message: "A busca de origem não tem CNAE para repetir nesta área." };
   }
 
-  const result = await prepareSearchOrder({
+  const result = await runWithUsageContext({ feature: "map_area_search" }, () => prepareSearchOrder({
     profileId: args.profileId,
     email: args.email,
     cnae: cnaeList.join("\n"),
@@ -88,7 +89,7 @@ export async function runAreaSearch(args: {
     capitalSocialMax: readNumberOrNull(payload.capitalSocialMax),
     activityStartYear: readNumberOrNull(payload.activityStartYear),
     activityStartYearExact: readBoolean(payload.activityStartYearExact)
-  }, { signal: args.signal });
+  }, { signal: args.signal }));
 
   if (!result.ok) {
     return { ok: false, reason: "error", message: result.error };

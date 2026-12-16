@@ -1,3 +1,4 @@
+import { runWithUsageContext } from "@/lib/usage/context";
 import Link from "next/link";
 import { notFound, redirect } from "next/navigation";
 import { EstablishmentDetails } from "@/components/establishment-details";
@@ -50,7 +51,7 @@ export default async function CompanyPage({ params, searchParams }: CompanyPageP
   }
 
   // Fonte única: Casa dos Dados. Nenhuma outra consulta externa acontece ao abrir a ficha.
-  const profile = await resolveCompanyProfile(data as EstablishmentRow, fetchCasaDosDadosCompanyByCnpj, (error) => {
+  const profile = await resolveCompanyProfile(data as EstablishmentRow, (cnpj: string) => runWithUsageContext({ profileId: user.id, feature: "company_page", reason: "ficha_incompleta" }, () => fetchCasaDosDadosCompanyByCnpj(cnpj)), (error) => {
     console.warn("[company] consulta detalhada indisponível", {
       kind: isCasaDosDadosError(error) ? error.kind : "unknown",
       status: isCasaDosDadosError(error) ? error.status : null

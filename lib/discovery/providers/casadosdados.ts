@@ -113,25 +113,42 @@ function sleep(ms: number, signal?: AbortSignal | null) {
 }
 
 /**
- * Retry conservador: somente erros transitórios, no máximo 2 novas tentativas.
- * - 429: só tenta novamente se a API informar Retry-After curto; caso contrário falha rápido
- *   (insistir aumentaria o bloqueio).
- * - 502/503/504, erro de rede e timeout: backoff exponencial com jitter.
+ * Retry mínimo, porque estas rotas consomem créditos:
+ * - 429: sem nova tentativa por padrão (a regra de cobrança não está confirmada). Com CASA_DOS_DADOS_RETRY_429=true,
+ *   UMA nova tentativa, só com Retry-After curto informado pela API.
+ * - Timeout, erro de rede e 5xx NÃO são repetidos: a requisição pode ter sido processada (e cobrada) sem que a
+ *   resposta chegasse; repetir arriscaria cobrança em dobro. A falha é devolvida e o usuário/ fluxo decide.
  */
 function computeRetryDelay(error: CasaDosDadosError, attempt: number): number | null {
-  if (error.kind === "rate_limit") {
+  // Não há confirmação de que um 429 não é cobrado: o retry é opt-in (CASA_DOS_DADOS_RETRY_429=true).
+  if (error.kind === "rate_limit" && process.env.CASA_DOS_DADOS_RETRY_429 === "true") {
     if (attempt >= 1 || error.retryAfterMs === null || error.retryAfterMs > MAX_RETRY_DELAY_MS) return null;
     return Math.max(250, error.retryAfterMs);
   }
+  return null;
+}
 
-  const transientStatus = error.status === 502 || error.status === 503 || error.status === 504;
-  const retryable = error.kind === "network" || (error.kind === "unavailable" && transientStatus) || error.kind === "timeout";
-  const maxAttempts = error.kind === "timeout" ? 1 : 2;
-  if (!retryable || attempt >= maxAttempts) return null;
+// Circuit breaker por instância: falhas de infraestrutura seguidas abrem o circuito por um curto período,
+// evitando disparar requisições (possivelmente cobradas) contra um fornecedor que não está respondendo.
+const BREAKER_FAILURE_THRESHOLD = 5;
+const BREAKER_WINDOW_MS = 60_000;
+const BREAKER_OPEN_MS = 30_000;
+const breaker = { failures: [] as number[], openUntil: 0 };
 
-  const backoff = BASE_RETRY_DELAY_MS * 2 ** attempt + Math.floor(Math.random() * 250);
-  const hinted = error.retryAfterMs ?? 0;
-  return Math.min(MAX_RETRY_DELAY_MS, Math.max(backoff, hinted));
+export function resetCasaDosDadosBreakerForTests() {
+  breaker.failures = [];
+  breaker.openUntil = 0;
+}
+
+function breakerRecordSuccess() {
+  breaker.failures = [];
+}
+
+function breakerRecordFailure(error: CasaDosDadosError) {
+  if (error.kind !== "timeout" && error.kind !== "network" && error.kind !== "unavailable") return;
+  const now = Date.now();
+  breaker.failures = [...breaker.failures.filter((at) => now - at < BREAKER_WINDOW_MS), now];
+  if (breaker.failures.length >= BREAKER_FAILURE_THRESHOLD) breaker.openUntil = now + BREAKER_OPEN_MS;
 }
 
 function logCasaDosDadosFailure(context: string, error: CasaDosDadosError, attempt: number, willRetry: boolean) {
@@ -231,10 +248,15 @@ async function requestCasaDosDados(
   }
 
   const operation = operationFromPath(path, method);
+  if (Date.now() < breaker.openUntil) {
+    // Nenhuma requisição é enviada ao fornecedor (e, portanto, nenhum crédito é arriscado).
+    throw new CasaDosDadosError("unavailable", "Consulta temporariamente suspensa após falhas consecutivas.");
+  }
   for (let attempt = 0; ; attempt += 1) {
     const startedAt = Date.now();
     try {
       const result = await performCasaDosDadosRequest(path, method, body, apiKey, signal);
+      breakerRecordSuccess();
       await recordProviderUsage({ provider: "casadosdados", operation, status: "ok", attempt, durationMs: Date.now() - startedAt });
       return result;
     } catch (error) {
@@ -251,6 +273,7 @@ async function requestCasaDosDados(
         durationMs: Date.now() - startedAt
       });
       if (normalized.kind === "aborted") throw normalized;
+      breakerRecordFailure(normalized);
       const delay = computeRetryDelay(normalized, attempt);
       logCasaDosDadosFailure(context, normalized, attempt, delay !== null);
       if (delay === null) throw normalized;
@@ -800,8 +823,8 @@ function writeDetailCache(cnpj: string, value: CasaDosDadosDetail) {
   detailCache.set(cnpj, { expiresAt: Date.now() + DETAIL_CACHE_TTL_MS, value });
 }
 
-async function loadCasaDosDadosCompanyByCnpj(normalizedCnpj: string): Promise<CasaDosDadosDetail> {
-  const rawPayload = await requestCasaDosDados(`${CASA_DOS_DADOS_DETAIL_PATH}/${normalizedCnpj}`, "GET", undefined, "detalhe");
+async function loadCasaDosDadosCompanyByCnpj(normalizedCnpj: string, signal?: AbortSignal | null): Promise<CasaDosDadosDetail> {
+  const rawPayload = await requestCasaDosDados(`${CASA_DOS_DADOS_DETAIL_PATH}/${normalizedCnpj}`, "GET", undefined, "detalhe", signal);
   const raw = rawPayload && typeof rawPayload === "object" && !Array.isArray(rawPayload)
     ? rawPayload as Record<string, unknown>
     : { data: rawPayload };
@@ -821,7 +844,7 @@ export function buildCasaDosDadosDetail(raw: Record<string, unknown>, fetchedAt:
   };
 }
 
-export async function fetchCasaDosDadosCompanyByCnpj(cnpj: string): Promise<CasaDosDadosDetail> {
+export async function fetchCasaDosDadosCompanyByCnpj(cnpj: string, options: { signal?: AbortSignal | null } = {}): Promise<CasaDosDadosDetail> {
   const normalizedCnpj = normalizeCnpj(cnpj);
   if (normalizedCnpj.length !== 14) {
     throw new CasaDosDadosError("invalid_request", "CNPJ inválido para consulta detalhada.");
@@ -839,7 +862,7 @@ export async function fetchCasaDosDadosCompanyByCnpj(cnpj: string): Promise<Casa
     return pending;
   }
 
-  const request = loadCasaDosDadosCompanyByCnpj(normalizedCnpj)
+  const request = loadCasaDosDadosCompanyByCnpj(normalizedCnpj, options.signal)
     .then((value) => {
       writeDetailCache(normalizedCnpj, value);
       return value;
@@ -903,7 +926,7 @@ export async function enrichWithCasaDosDadosDetails(rows: NormalizedEstablishmen
 
     summary.attempted += 1;
     try {
-      const detail = await fetchCasaDosDadosCompanyByCnpj(current.cnpj);
+      const detail = await fetchCasaDosDadosCompanyByCnpj(current.cnpj, { signal: options.signal });
       summary.succeeded += 1;
       return mergeCasaDosDadosEstablishment(current, detail.normalized, detail.raw, detail.fetchedAt ?? null);
     } catch (error) {
