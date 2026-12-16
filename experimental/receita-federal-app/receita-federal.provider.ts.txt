@@ -1,0 +1,426 @@
+import { cleanNormalizedEstablishment } from "@/lib/data-quality";
+import { getMotherDuckConfig } from "@/lib/env";
+import type { DiscoverySearchInput, DiscoverySearchOutput, NormalizedEstablishment } from "@/lib/types";
+
+/**
+ * Provedor `receita_federal`: consulta o catálogo próprio dos Dados Abertos do CNPJ (somente
+ * estabelecimentos ATIVOS) armazenado no MotherDuck. Experimental: só dev/E2E (ver lib/env.ts).
+ *
+ * Segurança: SQL 100% parametrizado (o único identificador interpolado, o nome do banco, é validado);
+ * somente token de leitura; limite fixo de linhas; sem SELECT *; sem SQL vindo do usuário ou da IA.
+ * Contatos (telefone/e-mail) são cadastrais da Receita e NÃO verificados — o payload sinaliza isso.
+ */
+
+export type ReceitaFederalErrorKind = "config" | "timeout" | "unavailable" | "invalid_request" | "aborted";
+
+export class ReceitaFederalError extends Error {
+  kind: ReceitaFederalErrorKind;
+  constructor(kind: ReceitaFederalErrorKind, message: string) {
+    super(message);
+    this.name = "ReceitaFederalError";
+    this.kind = kind;
+  }
+}
+
+export function isReceitaFederalError(error: unknown): error is ReceitaFederalError {
+  return error instanceof ReceitaFederalError;
+}
+
+export function isReceitaFederalAbort(error: unknown): boolean {
+  return isReceitaFederalError(error) && error.kind === "aborted";
+}
+
+type SqlParam = string | number;
+export type ReceitaFederalRunner = (sql: string, params: SqlParam[], signal?: AbortSignal | null) => Promise<Record<string, unknown>[]>;
+
+export type ReceitaFederalCatalogInfo = { competencia: string | null };
+
+const DB_IDENTIFIER = /^[A-Za-z][A-Za-z0-9_]{0,62}$/;
+const DESCRIPTION_CACHE_MS = 5 * 60 * 1000;
+
+export function stripAccentsUpper(value: string) {
+  return value.normalize("NFD").replace(/\p{M}/gu, "").toUpperCase().replace(/\s+/g, " ").trim();
+}
+
+function table(database: string, name: string) {
+  if (!DB_IDENTIFIER.test(database)) {
+    throw new ReceitaFederalError("config", "Nome do banco MotherDuck inválido.");
+  }
+  return `${database}.main.${name}`;
+}
+
+type SearchFilters = Pick<
+  DiscoverySearchInput,
+  | "requireEmail"
+  | "requirePhone"
+  | "requireAddress"
+  | "mobileOnly"
+  | "companySizes"
+  | "simplesOnly"
+  | "capitalSocialMin"
+  | "capitalSocialMax"
+  | "activityStartYear"
+  | "activityStartYearExact"
+>;
+
+/** Porte pedido na tela → condição SQL. A RF só distingue MEI/ME/EPP/DEMAIS (médio e grande são "DEMAIS"). */
+function companySizeCondition(code: string): string | null {
+  switch (code) {
+    case "mei":
+      return "e.mei = true";
+    case "micro":
+      return "(e.porte = 1 AND coalesce(e.mei, false) = false)";
+    case "small":
+      return "e.porte = 3";
+    case "medium":
+    case "large":
+      return "e.porte = 5";
+    default:
+      return null;
+  }
+}
+
+function sizeCodeFromLabel(value: string): string {
+  const v = stripAccentsUpper(value).toLowerCase();
+  if (/(^| )mei( |$)|microempreendedor/.test(v)) return "mei";
+  if (/micro/.test(v)) return "micro";
+  if (/pequeno|epp/.test(v)) return "small";
+  if (/medio/.test(v)) return "medium";
+  if (/grande/.test(v)) return "large";
+  return v;
+}
+
+/** Monta a cláusula WHERE e seus parâmetros (a ordem dos `?` segue a ordem de `params`). */
+export function buildReceitaFederalWhere(input: SearchFilters & { cnae: string; stateCode: string }, ibge: number | null) {
+  const cnae = Number(String(input.cnae).replace(/\D/g, ""));
+  const stateCode = input.stateCode.trim().toUpperCase();
+  if (!Number.isInteger(cnae) || cnae <= 0 || !/^[A-Z]{2}$/.test(stateCode)) {
+    throw new ReceitaFederalError("invalid_request", "CNAE ou UF inválidos.");
+  }
+
+  const clauses: string[] = ["e.uf = ?", "e.cnae = CAST(? AS INTEGER)"];
+  const params: SqlParam[] = [stateCode, cnae];
+
+  if (ibge !== null) {
+    clauses.push("e.mun_ibge = CAST(? AS INTEGER)");
+    params.push(ibge);
+  }
+  if (input.requireEmail) clauses.push("e.email IS NOT NULL");
+  if (input.requirePhone) clauses.push("(e.tel1 IS NOT NULL OR e.tel2 IS NOT NULL)");
+  if (input.mobileOnly) {
+    clauses.push("((length(e.tel1) = 11 AND substr(e.tel1, 3, 1) = '9') OR (length(e.tel2) = 11 AND substr(e.tel2, 3, 1) = '9'))");
+  }
+  if (input.requireAddress) clauses.push("e.logradouro IS NOT NULL");
+  if (input.simplesOnly) clauses.push("e.simples = true");
+
+  const sizeConditions = Array.from(new Set((input.companySizes ?? []).map(sizeCodeFromLabel)))
+    .map(companySizeCondition)
+    .filter((item): item is string => item !== null);
+  if (sizeConditions.length > 0) clauses.push(`(${sizeConditions.join(" OR ")})`);
+
+  if (typeof input.capitalSocialMin === "number" && Number.isFinite(input.capitalSocialMin)) {
+    clauses.push("e.capital >= CAST(? AS DECIMAL(18,2))");
+    params.push(input.capitalSocialMin);
+  }
+  if (typeof input.capitalSocialMax === "number" && Number.isFinite(input.capitalSocialMax)) {
+    clauses.push("e.capital <= CAST(? AS DECIMAL(18,2))");
+    params.push(input.capitalSocialMax);
+  }
+  if (typeof input.activityStartYear === "number" && Number.isInteger(input.activityStartYear)) {
+    clauses.push(`year(e.abertura) ${input.activityStartYearExact ? "=" : ">="} CAST(? AS INTEGER)`);
+    params.push(input.activityStartYear);
+  }
+
+  return { where: clauses.join(" AND "), params };
+}
+
+export function buildReceitaFederalSearchQuery(
+  input: SearchFilters & { cnae: string; stateCode: string },
+  ibge: number | null,
+  options: { database: string; limit: number }
+) {
+  const { where, params } = buildReceitaFederalWhere(input, ibge);
+  const limit = Math.max(1, Math.min(Math.trunc(options.limit), 10000));
+  const estab = table(options.database, "rf_estabelecimentos");
+  const sql = `SELECT e.cnpj, e.matriz, e.fantasia, e.razao_social, e.uf, e.mun_ibge, e.cnae,
+       array_to_string(e.cnaes_sec, ',') AS cnaes_sec, CAST(e.abertura AS VARCHAR) AS abertura, e.cep,
+       e.tipo_logradouro, e.logradouro, e.numero, e.complemento, e.bairro, e.tel1, e.tel2, e.email,
+       CAST(e.capital AS DOUBLE) AS capital, e.porte, e.natureza, e.simples, e.mei
+FROM ${estab} e WHERE ${where} ORDER BY e.cnpj LIMIT ${limit}`;
+  const countSql = `SELECT count(*) AS total FROM ${estab} e WHERE ${where}`;
+  return { sql, countSql, params };
+}
+
+function toNumber(value: unknown): number | null {
+  if (typeof value === "number") return Number.isFinite(value) ? value : null;
+  if (typeof value === "bigint") return Number(value);
+  if (typeof value === "string" && value.trim() !== "" && Number.isFinite(Number(value))) return Number(value);
+  return null;
+}
+
+function toText(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  return trimmed ? trimmed : null;
+}
+
+function toBool(value: unknown): boolean | null {
+  return typeof value === "boolean" ? value : null; // desconhecido continua NULL, nunca false
+}
+
+export type ReceitaFederalDimensions = {
+  cnaes: Map<number, string>;
+  naturezas: Map<number, string>;
+  portes: Map<number, string>;
+  cities: Map<number, string>;
+};
+
+const EMPTY_DIMENSIONS: ReceitaFederalDimensions = { cnaes: new Map(), naturezas: new Map(), portes: new Map(), cities: new Map() };
+
+export function mapReceitaFederalRow(
+  row: Record<string, unknown>,
+  context: { competencia: string | null; dimensions?: ReceitaFederalDimensions; preferMobile?: boolean }
+): NormalizedEstablishment | null {
+  const dims = context.dimensions ?? EMPTY_DIMENSIONS;
+  const cnpj = toText(row.cnpj)?.toUpperCase() ?? null;
+  if (!cnpj) return null;
+
+  const cnae = toNumber(row.cnae);
+  const natureza = toNumber(row.natureza);
+  const porte = toNumber(row.porte);
+  const ibge = toNumber(row.mun_ibge);
+  const mei = toBool(row.mei);
+  const secondaryCodes = (toText(row.cnaes_sec)?.split(",") ?? [])
+    .map((item) => Number(item))
+    .filter((item) => Number.isInteger(item) && item > 0);
+  const tel1 = toText(row.tel1);
+  const tel2 = toText(row.tel2);
+  const isMobile = (value: string | null) => Boolean(value && value.length === 11 && value[2] === "9");
+  const phone = context.preferMobile && !isMobile(tel1) && isMobile(tel2) ? tel2 : (tel1 ?? tel2);
+  const addressLine = [toText(row.tipo_logradouro), toText(row.logradouro)].filter(Boolean).join(" ") || null;
+  const porteLabel = porte === null || porte === 0 ? null : (dims.portes.get(porte) ?? null);
+
+  return cleanNormalizedEstablishment({
+    cnpj,
+    cnpjRoot: cnpj.slice(0, 8),
+    companyName: toText(row.razao_social) ?? "Sem razão social",
+    tradeName: toText(row.fantasia),
+    registrationStatus: "ATIVA",
+    openedAt: toText(row.abertura),
+    primaryCnaeCode: cnae === null ? null : String(cnae).padStart(7, "0"),
+    primaryCnaeDescription: cnae === null ? null : (dims.cnaes.get(cnae) ?? null),
+    secondaryCnaes: secondaryCodes.length
+      ? secondaryCodes.map((code) => ({ codigo: String(code).padStart(7, "0"), descricao: dims.cnaes.get(code) ?? null }))
+      : null,
+    legalNatureCode: natureza === null ? null : String(natureza).padStart(4, "0"),
+    legalNatureDescription: natureza === null ? null : (dims.naturezas.get(natureza) ?? null),
+    companySize: mei === true ? "MEI" : porteLabel,
+    simplesOptIn: toBool(row.simples),
+    meiOptIn: mei,
+    capitalSocial: toNumber(row.capital),
+    email: toText(row.email),
+    phone,
+    website: null,
+    country: "Brasil",
+    stateCode: toText(row.uf)?.toUpperCase() ?? null,
+    cityName: ibge === null ? null : (dims.cities.get(ibge) ?? null),
+    cityIbge: ibge === null ? null : String(ibge),
+    neighborhood: toText(row.bairro),
+    cep: toText(row.cep),
+    addressLine,
+    addressNumber: toText(row.numero),
+    complement: toText(row.complemento),
+    providerPayload: {
+      _fonte: "receita_federal",
+      competencia: context.competencia,
+      matriz: toBool(row.matriz),
+      // Telefone e e-mail vêm do cadastro da Receita Federal e não foram verificados.
+      contatos_cadastrais_nao_verificados: true
+    }
+  });
+}
+
+// ---- Execução no MotherDuck (somente leitura) ---------------------------------------------------
+
+type DuckConnection = {
+  runAndReadAll: (sql: string, values?: unknown[]) => Promise<{ getRowObjectsJS: () => Record<string, unknown>[] }>;
+  interrupt?: () => void;
+  closeSync?: () => void;
+};
+
+let instancePromise: Promise<{ connect: () => Promise<unknown> }> | null = null;
+
+/** A instância (pool do MotherDuck) é compartilhada; cada consulta usa a SUA conexão, para que timeout/abort de um usuário não interrompa outro. */
+async function getConnection(): Promise<DuckConnection> {
+  if (!instancePromise) {
+    const attempt = (async () => {
+      const config = getMotherDuckConfig();
+    // Import dinâmico: a Casa dos Dados e as demais rotas nunca carregam o binário nativo do DuckDB.
+    const { DuckDBInstance } = await import("@duckdb/node-api");
+    return (await DuckDBInstance.fromCache(`md:${config.database}`, {
+      motherduck_token: config.token,
+      // Em serverless o HOME é somente leitura: extensões do MotherDuck vão para /tmp.
+      home_directory: process.env.RECEITA_FEDERAL_DUCKDB_HOME || "/tmp"
+    })) as unknown as { connect: () => Promise<unknown> };
+    })();
+    instancePromise = attempt;
+    attempt.catch(() => {
+      if (instancePromise === attempt) instancePromise = null; // permite nova tentativa
+    });
+  }
+  const instance = await instancePromise;
+  return (await instance.connect()) as DuckConnection;
+}
+
+export function createMotherDuckRunner(): ReceitaFederalRunner {
+  return async (sql, params, signal) => {
+    if (signal?.aborted) throw new ReceitaFederalError("aborted", "Consulta cancelada.");
+    const timeoutMs = getMotherDuckConfig().queryTimeoutMs;
+    let connection: DuckConnection;
+    try {
+      connection = await Promise.race([
+        getConnection(),
+        new Promise<never>((_, reject) => setTimeout(() => reject(new Error("connect timeout")), timeoutMs).unref?.())
+      ]);
+    } catch {
+      throw new ReceitaFederalError("unavailable", "Base da Receita Federal indisponível.");
+    }
+    if (signal?.aborted) {
+      connection.closeSync?.();
+      throw new ReceitaFederalError("aborted", "Consulta cancelada.");
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let onAbort: (() => void) | undefined;
+    const guard = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        connection.interrupt?.();
+        reject(new ReceitaFederalError("timeout", "Consulta excedeu o tempo limite."));
+      }, timeoutMs);
+      onAbort = () => {
+        connection.interrupt?.();
+        reject(new ReceitaFederalError("aborted", "Consulta cancelada."));
+      };
+      signal?.addEventListener("abort", onAbort, { once: true });
+    });
+    try {
+      const reader = await Promise.race([connection.runAndReadAll(sql, params), guard]);
+      return reader.getRowObjectsJS();
+    } catch (error) {
+      if (isReceitaFederalError(error)) throw error;
+      instancePromise = null; // instância pode ter caído: recria na próxima chamada
+      throw new ReceitaFederalError("unavailable", "Falha ao consultar a base da Receita Federal.");
+    } finally {
+      if (timer) clearTimeout(timer);
+      try { connection.closeSync?.(); } catch { /* conexão já encerrada */ }
+      if (onAbort) signal?.removeEventListener("abort", onAbort);
+    }
+  };
+}
+
+type CachedValue<T> = { value: T; expiresAt: number };
+const cityCache = new Map<string, number | null>();
+let dimensionsCache: CachedValue<ReceitaFederalDimensions> | null = null;
+let competenciaCache: CachedValue<string | null> | null = null;
+
+/** Só para testes. */
+export function resetReceitaFederalCaches() {
+  cityCache.clear();
+  dimensionsCache = null;
+  competenciaCache = null;
+  instancePromise = null;
+}
+
+export async function getPublishedCompetencia(runner: ReceitaFederalRunner, database: string, signal?: AbortSignal | null): Promise<string | null> {
+  if (competenciaCache && competenciaCache.expiresAt > Date.now()) return competenciaCache.value;
+  const rows = await runner(`SELECT competencia FROM ${table(database, "rf_competencias")} WHERE publicada = true LIMIT 1`, [], signal);
+  const value = toText(rows[0]?.competencia);
+  competenciaCache = { value, expiresAt: Date.now() + DESCRIPTION_CACHE_MS };
+  return value;
+}
+
+async function loadDimensions(runner: ReceitaFederalRunner, database: string, signal?: AbortSignal | null): Promise<ReceitaFederalDimensions> {
+  if (dimensionsCache && dimensionsCache.expiresAt > Date.now()) return dimensionsCache.value;
+  const [cnaes, naturezas, portes, cities] = await Promise.all([
+    runner(`SELECT codigo, descricao FROM ${table(database, "rf_cnaes")}`, [], signal),
+    runner(`SELECT codigo, descricao FROM ${table(database, "rf_naturezas")}`, [], signal),
+    runner(`SELECT codigo, descricao FROM ${table(database, "rf_portes")}`, [], signal),
+    runner(`SELECT ibge AS codigo, nome AS descricao FROM ${table(database, "rf_municipios")}`, [], signal)
+  ]);
+  const toMap = (rows: Record<string, unknown>[]) => {
+    const map = new Map<number, string>();
+    for (const row of rows) {
+      const code = toNumber(row.codigo);
+      const text = toText(row.descricao);
+      if (code !== null && text) map.set(code, text);
+    }
+    return map;
+  };
+  const value = { cnaes: toMap(cnaes), naturezas: toMap(naturezas), portes: toMap(portes), cities: toMap(cities) };
+  dimensionsCache = { value, expiresAt: Date.now() + DESCRIPTION_CACHE_MS };
+  return value;
+}
+
+async function resolveCityIbge(runner: ReceitaFederalRunner, database: string, stateCode: string, cityName: string, signal?: AbortSignal | null): Promise<number | null> {
+  const key = `${stateCode}|${stripAccentsUpper(cityName)}`;
+  if (cityCache.has(key)) return cityCache.get(key) ?? null;
+  const rows = await runner(
+    `SELECT ibge FROM ${table(database, "rf_municipios")} WHERE uf = ? AND upper(strip_accents(nome)) = ? LIMIT 1`,
+    [stateCode, stripAccentsUpper(cityName)],
+    signal
+  );
+  const ibge = toNumber(rows[0]?.ibge);
+  if (cityCache.size >= 5000) cityCache.clear(); // limite de memória (a chave vem do texto do usuário)
+  cityCache.set(key, ibge);
+  return ibge;
+}
+
+/** Competência atualmente publicada (para compor a chave de cache sem consultar o catálogo todo). */
+export async function readReceitaFederalCompetencia(runner: ReceitaFederalRunner = createMotherDuckRunner()): Promise<string | null> {
+  return getPublishedCompetencia(runner, getMotherDuckConfig().database);
+}
+
+export async function searchWithReceitaFederal(
+  input: DiscoverySearchInput,
+  options: { signal?: AbortSignal | null; runner?: ReceitaFederalRunner } = {}
+): Promise<DiscoverySearchOutput & { competencia: string | null }> {
+  const config = getMotherDuckConfig();
+  const runner = options.runner ?? createMotherDuckRunner();
+  const stateCode = input.stateCode.trim().toUpperCase();
+  const cityName = input.cityName.trim();
+
+  let ibge: number | null = null;
+  if (cityName) {
+    ibge = await resolveCityIbge(runner, config.database, stateCode, cityName, options.signal);
+    if (ibge === null) {
+      // Cidade desconhecida no catálogo: resultado vazio e explícito, nunca uma busca estadual silenciosa.
+      return { provider: "receita_federal", raw: null, normalized: [], providerTotalResults: 0, fetchedResults: 0, pagesFetched: 1, hitFetchLimit: false, detailIncomplete: false, competencia: null };
+    }
+  }
+
+  const query = buildReceitaFederalSearchQuery(input, ibge, { database: config.database, limit: config.maxResults });
+  const [rows, countRows, dimensions, competencia] = await Promise.all([
+    runner(query.sql, query.params, options.signal),
+    runner(query.countSql, query.params, options.signal),
+    loadDimensions(runner, config.database, options.signal),
+    getPublishedCompetencia(runner, config.database, options.signal)
+  ]);
+
+  const normalized = rows
+    .map((row) => mapReceitaFederalRow(row, { competencia, dimensions, preferMobile: input.mobileOnly === true }))
+    .filter((row): row is NormalizedEstablishment => row !== null);
+  const total = toNumber(countRows[0]?.total) ?? normalized.length;
+
+  return {
+    provider: "receita_federal",
+    raw: null,
+    normalized,
+    providerTotalResults: total,
+    fetchedResults: normalized.length,
+    pagesFetched: 1,
+    hitFetchLimit: total > normalized.length,
+    detailIncomplete: false,
+    detailRequests: 0,
+    detailReused: 0,
+    competencia
+  };
+}

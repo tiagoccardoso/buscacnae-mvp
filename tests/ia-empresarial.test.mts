@@ -139,7 +139,7 @@ test("conversa completa do enunciado: números exatos, contexto herdado e comand
   assert.equal(a1.transparency?.universe, 10);
   assert.equal(a1.transparency?.period, "Abertas nos últimos 2 anos");
   assert.equal(a1.transparency?.referenceDate, REF);
-  assert.match(a1.transparency?.source ?? "", /Casa dos Dados/);
+  assert.match(a1.transparency?.source ?? "", /Cadastro empresarial/);
 
   // 2) "Quais municípios possuem mais empresas?" herda o recorte
   const a2 = await ask("Quais municípios possuem mais empresas?", a1.context);

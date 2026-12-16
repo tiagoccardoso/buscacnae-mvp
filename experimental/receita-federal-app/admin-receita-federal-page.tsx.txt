@@ -1,0 +1,148 @@
+import { notFound } from "next/navigation";
+import { getCurrentUser } from "@/lib/auth/server";
+import { isPlatformAdmin } from "@/lib/admin/platform-admin";
+import { loadReceitaFederalStatus, type StorageLevel } from "@/lib/admin/receita-federal-status";
+import { PageHeader } from "@/components/ui/page-header";
+import { formatDateTime } from "@/lib/format";
+
+export const dynamic = "force-dynamic";
+export const metadata = { title: "Base de Dados — Receita Federal", robots: { index: false, follow: false } };
+
+const LEVEL_LABEL: Record<StorageLevel, { label: string; className: string }> = {
+  normal: { label: "Normal", className: "pill success" },
+  atencao: { label: "Atenção", className: "pill warning" },
+  alerta: { label: "Alerta", className: "pill warning" },
+  critico: { label: "Crítico", className: "pill danger" },
+  desconhecido: { label: "Sem medição", className: "pill" }
+};
+
+function formatBytes(value: number | null) {
+  if (value === null) return "—";
+  const units = ["B", "KiB", "MiB", "GiB", "TiB"];
+  let size = value;
+  let unit = 0;
+  while (size >= 1024 && unit < units.length - 1) {
+    size /= 1024;
+    unit += 1;
+  }
+  return `${size.toLocaleString("pt-BR", { maximumFractionDigits: unit >= 3 ? 2 : 1 })} ${units[unit]}`;
+}
+
+const formatInt = (value: number | null) => (value === null ? "—" : value.toLocaleString("pt-BR"));
+
+export default async function ReceitaFederalAdminPage() {
+  // Autorização SEMPRE no servidor. Quem não é administrador recebe 404 (não revela que a página existe).
+  const user = await getCurrentUser();
+  if (!user || !isPlatformAdmin(user.email)) notFound();
+
+  const status = await loadReceitaFederalStatus();
+  const storage = status.armazenamento;
+  const level = LEVEL_LABEL[storage.nivel];
+
+  return (
+    <div className="stack">
+      <PageHeader
+        eyebrow="Administração"
+        title="Base de Dados — Receita Federal"
+        lead="Catálogo próprio de estabelecimentos ativos (Dados Abertos do CNPJ) no MotherDuck. Somente leitura: importações são executadas pelo pipeline, nunca por esta tela."
+      />
+
+      <section className="tile stack" aria-labelledby="rf-provedor">
+        <h2 id="rf-provedor" className="title-3">Provedor de pesquisa</h2>
+        <dl className="kv-list">
+          <div><dt>Provedor de produção</dt><dd>Casa dos Dados</dd></div>
+          <div><dt>Receita Federal (experimental)</dt><dd>{status.flag.habilitada ? "Habilitada neste ambiente" : "Desabilitada neste ambiente"}</dd></div>
+          <div><dt>DISCOVERY_PROVIDER</dt><dd>{status.flag.provedorSolicitado}</dd></div>
+          <div><dt>Ambiente</dt><dd>{status.flag.ambienteVercel}</dd></div>
+          <div><dt>Banco MotherDuck</dt><dd>{status.banco}</dd></div>
+        </dl>
+        {status.flag.ambienteVercel === "production" ? (
+          <p className="notice info">Em produção o provedor da Receita Federal fica bloqueado por regra de código, independentemente das variáveis.</p>
+        ) : null}
+      </section>
+
+      {!status.consultaOk ? (
+        <p className="notice danger" role="alert">Não foi possível consultar o MotherDuck. Verifique MOTHERDUCK_RO_TOKEN e MOTHERDUCK_DATABASE.</p>
+      ) : (
+        <>
+          <section className="tile stack" aria-labelledby="rf-competencia">
+            <h2 id="rf-competencia" className="title-3">Competência publicada</h2>
+            {status.competenciaPublicada ? (
+              <div className="stat-group">
+                <div><span className="caption">Competência</span><strong className="title-2">{status.competenciaPublicada.competencia}</strong></div>
+                <div><span className="caption">Escopo</span><strong className="title-2">{status.competenciaPublicada.escopo}</strong></div>
+                <div><span className="caption">Estabelecimentos ativos</span><strong className="title-2">{formatInt(status.competenciaPublicada.estabelecimentos)}</strong></div>
+                <div><span className="caption">Atualizada em (UTC)</span><strong className="title-2">{formatDateTime(status.competenciaPublicada.atualizadaEm)}</strong></div>
+              </div>
+            ) : (
+              <p className="notice warning">Nenhuma competência publicada.</p>
+            )}
+          </section>
+
+          <section className="tile stack" aria-labelledby="rf-armazenamento">
+            <h2 id="rf-armazenamento" className="title-3">Armazenamento <span className={level.className}>{level.label}</span></h2>
+            {storage.snapshot ? (
+              <div className="stat-group">
+                <div><span className="caption">Banco ativo (medido)</span><strong className="title-2">{formatBytes(storage.snapshot.bytes)}</strong></div>
+                <div><span className="caption">Medido em (UTC)</span><strong className="title-2">{formatDateTime(storage.snapshot.medidoEm)}</strong></div>
+                <div>
+                  <span className="caption">Projeção nacional (estimativa)</span>
+                  <strong className="title-2">{formatBytes(storage.snapshot.projecaoNacionalBytes)}</strong>
+                </div>
+              </div>
+            ) : (
+              <p className="notice info">Sem medição de armazenamento registrada.</p>
+            )}
+            <p className="footnote">
+              Limiares (configuráveis): atenção &gt; {storage.limiares.attentionGb} GB · alerta &gt; {storage.limiares.alertGb} GB · crítico &gt; {storage.limiares.criticalGb} GB.
+              {storage.bloqueiaOperacoesVolumosas ? " Operações volumosas (importação nacional, recarga completa) estão BLOQUEADAS neste nível." : ""}
+            </p>
+            {storage.snapshot ? (
+              <p className="footnote">A projeção nacional é uma estimativa proporcional (bytes por estabelecimento × estabelecimentos ativos do país) e pode superestimar, pois a medição inclui blocos de cargas anteriores.</p>
+            ) : null}
+          </section>
+
+          <section className="tile stack" aria-labelledby="rf-importacoes">
+            <h2 id="rf-importacoes" className="title-3">Últimas importações</h2>
+            {status.importacoes.length === 0 ? (
+              <p className="notice info">Nenhuma importação registrada.</p>
+            ) : (
+              <div className="table-responsive">
+                <table className="table">
+                  <thead>
+                    <tr><th>Competência</th><th>Escopo</th><th>Status</th><th>Início (UTC)</th><th>Duração</th><th>Parquet</th></tr>
+                  </thead>
+                  <tbody>
+                    {status.importacoes.map((item) => (
+                      <tr key={item.id}>
+                        <td data-label="Competência">{item.competencia}</td>
+                        <td data-label="Escopo">{item.escopo}</td>
+                        <td data-label="Status">
+                          {item.possivelmenteInterrompida ? "em andamento há mais de 30 min (provável interrupção)" : item.status}
+                          {item.erro ? ` — ${item.erro}` : ""}
+                        </td>
+                        <td data-label="Início">{formatDateTime(item.iniciadaEm)}</td>
+                        <td data-label="Duração">{item.segundos === null ? "—" : `${item.segundos.toLocaleString("pt-BR")} s`}</td>
+                        <td data-label="Parquet">{formatBytes(item.parquetBytes)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </section>
+        </>
+      )}
+
+      <section className="tile stack" aria-labelledby="rf-limitacoes">
+        <h2 id="rf-limitacoes" className="title-3">Limitações das métricas</h2>
+        <ul>
+          {status.limitacoes.map((item) => (
+            <li key={item} className="footnote">{item}</li>
+          ))}
+        </ul>
+        <p className="footnote">Gerado em {formatDateTime(status.geradoEm)}. Importação nacional e troca definitiva de provedor dependem de autorização expressa.</p>
+      </section>
+    </div>
+  );
+}

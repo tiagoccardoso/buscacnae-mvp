@@ -269,13 +269,6 @@ export function EstablishmentDetails({ establishment }: EstablishmentDetailsProp
           </section>
         ))}
       </div>
-
-      {hasContent(rawJsonPayload) ? (
-        <details className="disclosure-inline">
-          <summary>Dados brutos formatados (JSON)</summary>
-          <pre className="code-block">{safeJsonStringify(rawJsonPayload, 2)}</pre>
-        </details>
-      ) : null}
     </div>
   );
 }

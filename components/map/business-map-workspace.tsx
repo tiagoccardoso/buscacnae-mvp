@@ -764,7 +764,7 @@ export function BusinessMapWorkspace({
               <RegionInsights stats={regionStats} scopeLabel={region.kind === "municipality" ? "no município" : "na célula"} headingLevel="h4" />
             )}
             {region.kind === "municipality" ? (
-              <p className="footnote">Contagem pelo município informado no cadastro (Casa dos Dados), não pela posição no mapa.</p>
+              <p className="footnote">Contagem pelo município informado no cadastro, não pela posição no mapa.</p>
             ) : (
               <p className="footnote">Empresas atribuídas pela coordenada conhecida (sem o espalhamento visual dos marcadores).</p>
             )}

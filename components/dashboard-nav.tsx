@@ -29,12 +29,13 @@ const items = [
 ];
 
 /** Navegação do dashboard como controle segmentado, com indicação da seção atual. */
-export function DashboardNav() {
+export function DashboardNav({ showAdmin = false }: { showAdmin?: boolean }) {
   const pathname = usePathname() ?? "";
+  const visibleItems = showAdmin ? [...items, { href: "/admin", label: "Administração", match: () => false }] : items;
 
   return (
     <nav className="segmented" aria-label="Seções do dashboard">
-      {items.map((item) => {
+      {visibleItems.map((item) => {
         const active = item.match(pathname);
         return (
           <Link key={item.href} href={item.href} className="segmented-item" aria-current={active ? "page" : undefined}>

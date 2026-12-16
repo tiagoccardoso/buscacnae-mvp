@@ -107,7 +107,7 @@ export default async function CompanyPage({ params, searchParams }: CompanyPageP
           ) : null}
         </div>
         <p className="section-copy">
-          Informações cadastrais da Casa dos Dados, reunidas em uma leitura única.
+          Informações cadastrais empresariais, reunidas em uma leitura única.
         </p>
       </div>
 

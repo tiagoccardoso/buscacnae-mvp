@@ -307,7 +307,7 @@ export async function answerQuestion(request: unknown, dataset: AssistantDataset
     universeCounts: dataset.universe,
     period: periodLabel(call.filters) ?? (call.filters.opened ? openedFilterLabel(call.filters.opened) : null),
     referenceDate: dataset.referenceDate,
-    source: `Casa dos Dados — empresas da busca “${dataset.source.headline}”${createdAt ? ` (${createdAt})` : ""}`,
+    source: `Cadastro empresarial — empresas da busca “${dataset.source.headline}”${createdAt ? ` (${createdAt})` : ""}`,
     notes
   };
 
