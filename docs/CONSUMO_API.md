@@ -47,3 +47,51 @@ Esses números contam requisições, **não créditos nem reais**. Não há hist
 - **Fase B (crítica, aguarda respostas do usuário):** contagem por categoria → orçamento → checkout → aquisição após pagamento, estados do pedido, reserva de orçamento, política de complemento/reembolso, amostra antes da compra.
 - **Fase C:** painel "Eficiência da API", limites de pesquisas gratuitas, alertas por e-mail, edição das configurações.
 - Webhook do Stripe: hoje valida assinatura mas não registra `event.id` (idempotência explícita entra na fase B).
+
+## Regras de cobrança informadas pelo operador (2026-12-16)
+
+Fonte: informado pelo dono do produto; **não documentado publicamente** pelo fornecedor.
+
+- Pesquisa avançada (v5): cobrada **por registro retornado** (pesquisa vazia = 0).
+- Consulta por CNPJ: custa **1 registro**.
+- Chamada vazia ou com erro: **não consome** crédito.
+- Não confirmado: se `limite: 1` devolve `total` e custa 1 crédito (teste real de até 10 créditos pendente).
+
+Consequências já aplicadas:
+- O registro de consumo grava `quantity = registros retornados` (`unit: row`) nas pesquisas; erros gravam 0.
+- Créditos estimados = registros × regra + detalhes × regra (painel Administração → Consumo).
+- Reprecificação da linha de base: uma pesquisa pré-pagamento de 1.000 empresas custa cerca de **2.000 créditos** (1.000 registros + 1.000 detalhamentos), não 1.020 requisições.
+
+## Validade da ficha da empresa
+
+`cache.company_ttl_days` (padrão 30) agora é usada: a ficha não reconsulta o fornecedor enquanto o carimbo
+`casadosdados_detalhe_em` estiver dentro da validade, mesmo com poucos campos preenchidos (antes, empresas sem
+e-mail/telefone/CEP reconsultavam a cada abertura, 1 crédito por abertura).
+`cache.count_ttl_hours` ainda **não** é usada: será usada na contagem da Fase B.
+
+## Fase B — compra com cotação e aquisição só após o pagamento
+
+Estado: **núcleo + webhook + retomada implementados, atrás da flag `ACQUISITION_FLOW_ENABLED` (desligada)**. Telas/rotas do
+cliente (cotação, escolha de categoria, checkout, acompanhamento) e a ligação da entrega com as listas/downloads atuais **ainda
+não existem**; o fluxo atual de venda segue intacto. Esquema: `sql/neon_acquisition_orders.sql` (aplicado só na homologação).
+
+Fluxo: Filtros → Cotação (4 contagens de 1 registro, cumulativas: `phone ⊆ base`, `email ⊆ base`, `complete ⊆ phone ∩ email`)
+→ Pedido (categoria + quantidade ≤ contada) → Checkout (uma sessão por pedido, idempotente) → Pagamento confirmado (webhook:
+evento + pedido numa única instrução; valor/moeda conferidos) → Aquisição retomável (cursor por deslocamento com CAS, trava por
+pedido que **falha fechada**, lotes de até 5 páginas) → Entrega. Reembolso proporcional automático se entregar menos
+(`floor(pago × não entregues ÷ contratados)`, intenção registrada antes de chamar o Stripe, chave de idempotência com o total).
+Divergência de pagamento (valor/moeda/pedido inexistente) = nada adquirido + reembolso integral. Orçamento: contador atômico
+por ciclo (mês) via `ACQUISITION_CREDIT_LIMIT`; falta de orçamento = pedido `failed` e reembolso integral.
+
+Retomada: `GET /api/acquisition/resume` (cron; `Authorization: Bearer $CRON_SECRET`) continua pedidos `paid/processing` parados,
+conclui reembolsos pendentes e pedidos terminais sem reembolso. **Falta registrar o cron na Vercel** (plano ainda não verificado;
+no plano Hobby o cron é diário).
+
+Riscos residuais conhecidos:
+- Se o processo cair depois de o fornecedor responder uma página e antes de gravar o cursor, a retomada repete essa página
+  (custo máximo: uma página). Sem idempotência do fornecedor não há correção local.
+- Se a ordenação do fornecedor não for estável entre páginas, pode haver registros repetidos (descartados e pagos) ou pulados.
+- A reserva de créditos usa `INSERT … ON CONFLICT DO UPDATE … WHERE` (correto em Postgres real); os testes rodam em PGlite
+  (conexão única) e **não provam concorrência real**.
+- Custo da contagem (`limite: 1`) **não confirmado** com créditos reais (teste adiado); cotações saem com `counts_confirmed=false`.
+- Cada cotação nova gasta até 4 créditos (limite de 30/hora por cliente e uma consulta por filtro por vez).

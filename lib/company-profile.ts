@@ -205,6 +205,15 @@ export function buildEstablishmentUpdatePayload(row: EstablishmentRow) {
   };
 }
 
+/** O carimbo do último detalhamento está dentro da validade? Sem validade informada, nunca é "fresco". */
+export function isDetailFresh(payload: unknown, ttlMs?: number, now: number = Date.now()): boolean {
+  if (!ttlMs || ttlMs <= 0 || !payload || typeof payload !== "object") return false;
+  const stamp = (payload as Record<string, unknown>)[DETAIL_FETCHED_AT_KEY];
+  if (typeof stamp !== "string") return false;
+  const at = Date.parse(stamp);
+  return Number.isFinite(at) && now - at >= 0 && now - at < ttlMs;
+}
+
 /**
  * Resolve os dados exibidos na ficha. Única dependência externa: `fetchDetail`
  * (consulta detalhada da Casa dos Dados). Erros não derrubam a ficha.
@@ -212,10 +221,17 @@ export function buildEstablishmentUpdatePayload(row: EstablishmentRow) {
 export async function resolveCompanyProfile(
   row: EstablishmentRow,
   fetchDetail: CompanyDetailFetcher,
-  onDetailError?: (error: unknown) => void
+  onDetailError?: (error: unknown) => void,
+  options: { freshTtlMs?: number; now?: number } = {}
 ): Promise<CompanyProfileResult> {
   const legacy = hasLegacyProviderData(row.provider_payload);
   const sanitizedRow: EstablishmentRow = { ...row, provider_payload: sanitizeProviderPayload(row.provider_payload ?? null) };
+
+  // Detalhe consultado dentro da validade configurada: não consulta de novo (cada consulta custa 1 crédito),
+  // mesmo que a empresa tenha poucos campos preenchidos (sem e-mail/telefone/CEP no cadastro).
+  if (!legacy && isDetailFresh(row.provider_payload, options.freshTtlMs, options.now)) {
+    return { company: sanitizedRow, updatePayload: null, refreshed: false, pendingRevalidation: false };
+  }
 
   if (!needsDetailedRefresh(row)) {
     return { company: sanitizedRow, updatePayload: null, refreshed: false, pendingRevalidation: false };

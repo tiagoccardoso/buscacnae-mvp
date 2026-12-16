@@ -21,13 +21,14 @@ export default async function AdminConsumptionPage() {
     <div className="stack">
       <section className="tile stack" aria-labelledby="c-reg">
         <h2 id="c-reg" className="title-3">Consultas empresariais — registrado</h2>
-        <p className="footnote">Período: {cycle ? `ciclo atual (desde ${cycle.start.toLocaleDateString("pt-BR", { timeZone: "UTC" })})` : "últimos 30 dias (defina o dia de renovação para usar o ciclo)"}. Requisições não são créditos.</p>
+        <p className="footnote">Período: {cycle ? `ciclo atual (desde ${cycle.start.toLocaleDateString("pt-BR", { timeZone: "UTC" })})` : "últimos 30 dias (defina o dia de renovação para usar o ciclo)"}. O plano cobra por registro retornado, não por requisição.</p>
         {!totals ? (
           <p className="notice warning">Não há registros de consumo disponíveis (tabela ainda não criada ou sem dados).</p>
         ) : (
           <div className="stat-group">
             <div><span className="caption">Requisições ao fornecedor</span><strong className="title-2">{int(requests)}</strong></div>
-            <div><span className="caption">Pesquisas (ok / falha)</span><strong className="title-2">{int(totals.searchOk)} / {int(totals.searchError)}</strong></div>
+            <div><span className="caption">Pesquisas: requisições (ok / falha)</span><strong className="title-2">{int(totals.searchOk)} / {int(totals.searchError)}</strong></div>
+            <div><span className="caption">Registros retornados (cobrados)</span><strong className="title-2">{int(totals.searchRows)}</strong></div>
             <div><span className="caption">Detalhamentos (ok / falha)</span><strong className="title-2">{int(totals.detailOk)} / {int(totals.detailError)}</strong></div>
             <div><span className="caption">Evitadas pelo cache</span><strong className="title-2">{int(totals.cacheHitsSearch + totals.cacheHitsDetail)}</strong></div>
             <div><span className="caption">Aproveitamento do cache</span><strong className="title-2">{hit === null ? "—" : `${(hit * 100).toFixed(1)}%`}</strong></div>
@@ -77,8 +78,8 @@ export default async function AdminConsumptionPage() {
           <label className="field">Nome do plano<input className="input" name="plan_name" defaultValue={config?.planName ?? ""} maxLength={120} /></label>
           <label className="field">Mensalidade (R$)<input className="input" name="monthly_fee" inputMode="decimal" defaultValue={config?.monthlyFeeCents === null || !config ? "" : (config.monthlyFeeCents! / 100).toString()} /></label>
           <label className="field">Créditos contratados no ciclo<input className="input" name="credits_total" inputMode="numeric" defaultValue={config?.creditsTotal ?? ""} /></label>
-          <label className="field">Créditos por requisição de pesquisa<input className="input" name="credits_per_search" inputMode="decimal" defaultValue={config?.creditsPerSearchRequest ?? ""} /></label>
-          <label className="field">Créditos por requisição de detalhamento<input className="input" name="credits_per_detail" inputMode="decimal" defaultValue={config?.creditsPerDetailRequest ?? ""} /></label>
+          <label className="field">Créditos por registro retornado (pesquisa)<input className="input" name="credits_per_search" inputMode="decimal" defaultValue={config?.creditsPerSearchRequest ?? ""} /></label>
+          <label className="field">Créditos por consulta de detalhamento<input className="input" name="credits_per_detail" inputMode="decimal" defaultValue={config?.creditsPerDetailRequest ?? ""} /></label>
           <label className="field">Dia de renovação (1–31)<input className="input" name="renewal_day" inputMode="numeric" defaultValue={config?.cycleRenewalDay ?? ""} /></label>
           <label className="field">Observações<textarea className="textarea" name="notes" maxLength={500} defaultValue={config?.notes ?? ""} /></label>
           <button className="button" type="submit">Salvar plano</button>

@@ -139,3 +139,61 @@ describe("atribuição e agregação do consumo", () => {
     assert.equal(detail.from_cache, true);
   });
 });
+
+describe("contabilização por registro retornado", () => {
+  test("pesquisa registra os registros retornados (vazio = 0); erro registra 0; detalhe registra 1", async () => {
+    process.env.CASA_DOS_DADOS_API_KEY = "k";
+    process.env.DISCOVERY_PAGE_SIZE = "50";
+    await db.exec(`DELETE FROM provider_usage_events`);
+    const mod = await import("../lib/discovery/providers/casadosdados.ts");
+    const original = globalThis.fetch;
+    let mode: "rows" | "empty" | "error" = "rows";
+    (globalThis as any).fetch = async (_url: string, init: any = {}) => {
+      if (mode === "error") return new Response("", { status: 503 });
+      if ((init.method ?? "GET") === "POST") {
+        const cnpjs = mode === "empty" ? [] : [{ cnpj: "11111111000191" }, { cnpj: "22222222000191" }, { cnpj: "33333333000191" }];
+        return new Response(JSON.stringify({ total: cnpjs.length, cnpjs }), { status: 200, headers: { "content-type": "application/json" } });
+      }
+      return new Response(JSON.stringify({ cnpj: "11111111000191", razao_social: "X" }), { status: 200, headers: { "content-type": "application/json" } });
+    };
+    try {
+      const base = { profileId: "p", cnae: "4781-4/00", stateCode: "PR", cityName: "" };
+      mod.resetCasaDosDadosBreakerForTests();
+      await mod.searchWithCasaDosDados(base);
+      mode = "empty";
+      await mod.searchWithCasaDosDados(base);
+      mode = "error";
+      await assert.rejects(mod.searchWithCasaDosDados(base));
+    } finally {
+      (globalThis as any).fetch = original;
+    }
+    const rows = (await db.query<{ operation: string; status: string; quantity: number; unit: string }>(
+      `SELECT operation, status, quantity, unit FROM provider_usage_events ORDER BY id`)).rows;
+    const search = rows.filter((r) => r.operation === "search");
+    assert.deepEqual(search.map((r) => [r.status, Number(r.quantity), r.unit]), [["ok", 3, "row"], ["ok", 0, "row"], ["error", 0, "request"]]);
+    assert.equal(rows.filter((r) => r.operation === "detail" && r.status === "ok").every((r) => Number(r.quantity) === 1), true);
+    assert.equal(rows.filter((r) => r.operation === "detail" && r.status === "ok").length, 3, "um detalhe por empresa da primeira pesquisa");
+  });
+  test("créditos estimados = registros × regra + detalhes × regra", async () => {
+    const { estimateCredits } = await import("../lib/admin/metrics.ts");
+    assert.equal(estimateCredits({ searchRows: 1000, detailOk: 1000 }, { creditsPerSearchRequest: 1, creditsPerDetailRequest: 1 }), 2000);
+    assert.equal(estimateCredits({ searchRows: 1000, detailOk: 0 }, null), null);
+  });
+});
+
+describe("validade da ficha da empresa", () => {
+  test("detalhe dentro da validade não é consultado de novo, mesmo com poucos campos preenchidos", async () => {
+    const { isDetailFresh, resolveCompanyProfile } = await import("../lib/company-profile.ts");
+    const now = Date.parse("2026-12-16T12:00:00Z");
+    const day = 86_400_000;
+    assert.equal(isDetailFresh({ casadosdados_detalhe_em: "2026-12-10T00:00:00Z" }, 30 * day, now), true);
+    assert.equal(isDetailFresh({ casadosdados_detalhe_em: "2026-10-01T00:00:00Z" }, 30 * day, now), false);
+    assert.equal(isDetailFresh({ casadosdados_detalhe_em: "2026-12-10T00:00:00Z" }, undefined, now), false, "sem validade configurada nunca é fresco");
+    assert.equal(isDetailFresh({}, 30 * day, now), false);
+    let fetched = 0;
+    const row = { cnpj: "11111111000191", provider_payload: { casadosdados_detalhe_em: "2026-12-10T00:00:00Z" } } as never;
+    const out = await resolveCompanyProfile(row, async () => { fetched += 1; throw new Error("não deveria consultar"); }, undefined, { freshTtlMs: 30 * day, now });
+    assert.equal(fetched, 0);
+    assert.equal(out.refreshed, false);
+  });
+});

@@ -257,7 +257,17 @@ async function requestCasaDosDados(
     try {
       const result = await performCasaDosDadosRequest(path, method, body, apiKey, signal);
       breakerRecordSuccess();
-      await recordProviderUsage({ provider: "casadosdados", operation, status: "ok", attempt, durationMs: Date.now() - startedAt });
+      // O plano cobra por REGISTRO: pesquisa = registros retornados (vazio = 0); detalhe = 1 consulta.
+      const isSearch = operation === "search";
+      await recordProviderUsage({
+        provider: "casadosdados",
+        operation,
+        status: "ok",
+        attempt,
+        durationMs: Date.now() - startedAt,
+        quantity: isSearch ? extractCasaDosDadosRows(result).length : 1,
+        unit: isSearch ? "row" : "request"
+      });
       return result;
     } catch (error) {
       const normalized = isCasaDosDadosError(error)
@@ -268,6 +278,7 @@ async function requestCasaDosDados(
         provider: "casadosdados",
         operation,
         status: normalized.kind === "aborted" ? "aborted" : "error",
+        quantity: 0, // erro/abortado não consome crédito (informado pelo usuário)
         attempt,
         httpStatus: normalized.status ?? null,
         durationMs: Date.now() - startedAt
@@ -1101,4 +1112,32 @@ export async function searchWithCasaDosDados(
     detailRequests: enrichment.summary.attempted,
     detailReused: enrichment.summary.reused
   };
+}
+
+/**
+ * Uma única página da pesquisa (para contagem com limite 1 e aquisição paginada). Cada registro devolvido é cobrado
+ * pelo plano; por isso o chamador define `limit` com o mínimo necessário.
+ */
+export async function fetchCasaDosDadosPage(
+  input: DiscoverySearchInput,
+  page: number,
+  limit: number,
+  options: { signal?: AbortSignal | null } = {}
+): Promise<{ total: number | null; cnpjs: string[]; rows: number }> {
+  const body = buildCasaDosDadosSearchBody(input);
+  const safeLimit = Math.min(Math.max(1, Math.trunc(limit)), CASA_DOS_DADOS_MAX_PAGE_SIZE);
+  const raw = await requestCasaDosDados(
+    CASA_DOS_DADOS_SEARCH_PATH,
+    "POST",
+    { ...body, pagina: Math.max(1, Math.trunc(page)), limite: safeLimit },
+    "pesquisa",
+    options.signal
+  );
+  const items = extractCasaDosDadosRows(raw);
+  const cnpjs: string[] = [];
+  for (const item of items) {
+    const cnpj = extractCasaDosDadosCnpj(item);
+    if (cnpj) cnpjs.push(cnpj);
+  }
+  return { total: extractCasaDosDadosTotal(raw), cnpjs, rows: items.length };
 }

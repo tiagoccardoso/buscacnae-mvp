@@ -15,7 +15,10 @@ export type CostConfig = {
 };
 
 export type UsageTotals = {
+  /** Requisições de pesquisa bem-sucedidas (contagem de chamadas). */
   searchOk: number;
+  /** Registros retornados pelas pesquisas (é o que o plano cobra). */
+  searchRows: number;
   searchError: number;
   detailOk: number;
   detailError: number;
@@ -51,9 +54,11 @@ export function usageWindowStart(cycleStart: Date | null, now = Date.now()): Dat
 }
 
 /** Créditos ESTIMADOS: requisições bem-sucedidas × regra de créditos informada manualmente. Sem regra => null (não inventa). */
-export function estimateCredits(totals: Pick<UsageTotals, "searchOk" | "detailOk">, config: Pick<CostConfig, "creditsPerSearchRequest" | "creditsPerDetailRequest"> | null) {
+export function estimateCredits(totals: Pick<UsageTotals, "searchRows" | "detailOk">, config: Pick<CostConfig, "creditsPerSearchRequest" | "creditsPerDetailRequest"> | null) {
+  // Plano cobra por REGISTRO retornado (informado pelo usuário): créditos = registros da pesquisa × regra + detalhes × regra.
+  // A coluna credits_per_search_request guarda os créditos por registro retornado.
   if (!config || config.creditsPerSearchRequest === null || config.creditsPerDetailRequest === null) return null;
-  return totals.searchOk * config.creditsPerSearchRequest + totals.detailOk * config.creditsPerDetailRequest;
+  return totals.searchRows * config.creditsPerSearchRequest + totals.detailOk * config.creditsPerDetailRequest;
 }
 
 /** Projeção linear até o fim do ciclo, com base no consumo já ocorrido. Estimativa. */
@@ -93,10 +98,11 @@ export async function getUsageTotals(provider: string, since: Date): Promise<Usa
   try {
     const rows = (await sql`
       SELECT
-        COALESCE(SUM(quantity) FILTER (WHERE operation = 'search' AND status = 'ok'), 0) AS search_ok,
-        COALESCE(SUM(quantity) FILTER (WHERE operation = 'search' AND status = 'error'), 0) AS search_error,
+        count(*) FILTER (WHERE operation = 'search' AND status = 'ok') AS search_ok,
+        COALESCE(SUM(quantity) FILTER (WHERE operation = 'search' AND status = 'ok'), 0) AS search_rows,
+        count(*) FILTER (WHERE operation = 'search' AND status = 'error') AS search_error,
         COALESCE(SUM(quantity) FILTER (WHERE operation = 'detail' AND status = 'ok'), 0) AS detail_ok,
-        COALESCE(SUM(quantity) FILTER (WHERE operation = 'detail' AND status = 'error'), 0) AS detail_error,
+        count(*) FILTER (WHERE operation = 'detail' AND status = 'error') AS detail_error,
         COALESCE(SUM(quantity) FILTER (WHERE operation NOT IN ('search', 'detail') AND status IN ('ok', 'error')), 0) AS other_requests,
         COALESCE(SUM(quantity) FILTER (WHERE operation = 'search' AND status = 'cache_hit'), 0) AS cache_search,
         COALESCE(SUM(quantity) FILTER (WHERE operation = 'detail' AND status = 'cache_hit'), 0) AS cache_detail,
@@ -108,7 +114,7 @@ export async function getUsageTotals(provider: string, since: Date): Promise<Usa
     `) as Record<string, unknown>[];
     const r = rows[0] ?? {};
     return {
-      searchOk: num(r.search_ok), searchError: num(r.search_error), detailOk: num(r.detail_ok), detailError: num(r.detail_error),
+      searchOk: num(r.search_ok), searchRows: num(r.search_rows), searchError: num(r.search_error), detailOk: num(r.detail_ok), detailError: num(r.detail_error),
       otherRequests: num(r.other_requests), cacheHitsSearch: num(r.cache_search), cacheHitsDetail: num(r.cache_detail), aborted: num(r.aborted),
       avgDurationMs: numOrNull(r.avg_ms) === null ? null : Math.round(num(r.avg_ms)),
       p95DurationMs: numOrNull(r.p95_ms) === null ? null : Math.round(num(r.p95_ms))

@@ -1,3 +1,4 @@
+import { getNumericSetting } from "@/lib/settings/platform-settings";
 import { runWithUsageContext } from "@/lib/usage/context";
 import Link from "next/link";
 import { notFound, redirect } from "next/navigation";
@@ -56,7 +57,7 @@ export default async function CompanyPage({ params, searchParams }: CompanyPageP
       kind: isCasaDosDadosError(error) ? error.kind : "unknown",
       status: isCasaDosDadosError(error) ? error.status : null
     });
-  });
+  }, { freshTtlMs: (await getNumericSetting("cache.company_ttl_days")) * 86_400_000 });
   const company = profile.company;
   // Modelo normalizado para o cabeçalho da ficha (situação, matriz/filial, localidade).
   const normalized = companyFromEstablishment(company as unknown as Record<string, unknown>);
