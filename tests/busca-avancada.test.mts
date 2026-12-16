@@ -435,7 +435,7 @@ describe("cliente e fallback", () => {
           }
         }
       ),
-      (error: unknown) => error instanceof CompanySearchUnavailableError && /Casa dos Dados/.test(error.message)
+      (error: unknown) => error instanceof CompanySearchUnavailableError && /novas empresas/.test(error.message) && !/Casa dos Dados/.test(error.message)
     );
   });
 

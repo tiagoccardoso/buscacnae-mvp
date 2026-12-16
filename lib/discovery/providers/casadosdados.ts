@@ -1,4 +1,5 @@
 import { getCasaDosDadosKey, getCasaDosDadosTimeoutMs, getDiscoveryMaxResults, getDiscoveryPageSize } from "@/lib/env";
+import { operationFromPath, recordProviderUsage } from "@/lib/usage/record";
 import { DiscoverySearchInput, DiscoverySearchOutput, NormalizedEstablishment } from "@/lib/types";
 import {
   coalesceArray,
@@ -229,13 +230,26 @@ async function requestCasaDosDados(
     throw error;
   }
 
+  const operation = operationFromPath(path, method);
   for (let attempt = 0; ; attempt += 1) {
+    const startedAt = Date.now();
     try {
-      return await performCasaDosDadosRequest(path, method, body, apiKey, signal);
+      const result = await performCasaDosDadosRequest(path, method, body, apiKey, signal);
+      await recordProviderUsage({ provider: "casadosdados", operation, status: "ok", attempt, durationMs: Date.now() - startedAt });
+      return result;
     } catch (error) {
       const normalized = isCasaDosDadosError(error)
         ? error
         : new CasaDosDadosError("network", "Falha inesperada ao consultar a Casa dos Dados.");
+      // Cada tentativa (inclusive retry) é uma requisição real ao fornecedor e é registrada separadamente.
+      await recordProviderUsage({
+        provider: "casadosdados",
+        operation,
+        status: normalized.kind === "aborted" ? "aborted" : "error",
+        attempt,
+        httpStatus: normalized.status ?? null,
+        durationMs: Date.now() - startedAt
+      });
       if (normalized.kind === "aborted") throw normalized;
       const delay = computeRetryDelay(normalized, attempt);
       logCasaDosDadosFailure(context, normalized, attempt, delay !== null);
@@ -814,10 +828,16 @@ export async function fetchCasaDosDadosCompanyByCnpj(cnpj: string): Promise<Casa
   }
 
   const cached = readDetailCache(normalizedCnpj);
-  if (cached) return cached;
+  if (cached) {
+    await recordProviderUsage({ provider: "casadosdados", operation: "detail", status: "cache_hit", fromCache: true });
+    return cached;
+  }
 
   const pending = detailInFlight.get(normalizedCnpj);
-  if (pending) return pending;
+  if (pending) {
+    await recordProviderUsage({ provider: "casadosdados", operation: "detail", status: "cache_hit", fromCache: true });
+    return pending;
+  }
 
   const request = loadCasaDosDadosCompanyByCnpj(normalizedCnpj)
     .then((value) => {
@@ -901,6 +921,10 @@ export async function enrichWithCasaDosDadosDetails(rows: NormalizedEstablishmen
   }
   if (summary.reused > 0) {
     console.info("[casadosdados] consultas detalhadas reaproveitadas do banco", { reused: summary.reused, requested: summary.attempted });
+  }
+  if (summary.reused > 0) {
+    // Requisições de detalhe evitadas (economia do cache), em uma única linha agregada.
+    await recordProviderUsage({ provider: "casadosdados", operation: "detail", status: "cache_hit", quantity: summary.reused, unit: "row", fromCache: true });
   }
 
   return { rows: enriched, summary };

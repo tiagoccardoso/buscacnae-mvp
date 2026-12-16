@@ -36,7 +36,7 @@ export function UniverseSummary({ counts, filteredCount = null, className = "" }
       <div className="universe-summary-body">
         <dl className="universe-lines">
           <div>
-            <dt>Informadas pela Casa dos Dados</dt>
+            <dt>Informadas pela fonte de dados</dt>
             <dd className="numeric">{numberFormat.format(counts.reported)}</dd>
           </div>
           <div>

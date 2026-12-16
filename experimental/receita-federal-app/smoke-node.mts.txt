@@ -1,0 +1,28 @@
+/**
+ * Teste de fumaça do provedor receita_federal contra o MotherDuck real (somente leitura).
+ * Uso (token vem do ambiente; nunca é impresso):  npx tsx scripts/receita-federal/smoke-node.mts
+ */
+const { searchWithReceitaFederal, createMotherDuckRunner } = await import("../../lib/discovery/providers/receita-federal.ts");
+
+const runner = createMotherDuckRunner();
+const cases = [
+  { name: "Pato Branco / comércio de vestuário", cnae: "4781400", cityName: "Pato Branco", stateCode: "PR" },
+  { name: "Curitiba / com telefone e e-mail", cnae: "4781400", cityName: "Curitiba", stateCode: "PR", requirePhone: true, requireEmail: true },
+  { name: "Estado todo (PR) / MEI", cnae: "9602501", cityName: "", stateCode: "PR", companySizes: ["MEI"] }
+];
+for (const [index, item] of cases.entries()) {
+  const started = performance.now();
+  const output = await searchWithReceitaFederal({ profileId: "smoke", ...item } as never, { runner });
+  const ms = Math.round(performance.now() - started);
+  const first = output.normalized[0];
+  console.log(JSON.stringify({
+    caso: item.name, tentativa: index + 1, ms, total: output.providerTotalResults, retornados: output.fetchedResults,
+    limiteAtingido: output.hitFetchLimit, competencia: output.competencia,
+    exemplo: first ? { cnpj: first.cnpj.slice(0, 8) + "******", cidade: first.cityName, cnae: first.primaryCnaeCode, porte: first.companySize, temTel: Boolean(first.phone), temEmail: Boolean(first.email) } : null
+  }));
+}
+// segunda rodada: conexão e dimensões já em cache
+const started = performance.now();
+await searchWithReceitaFederal({ profileId: "smoke", ...cases[0] } as never, { runner });
+console.log(JSON.stringify({ caso: "repetição Pato Branco (conexão quente)", ms: Math.round(performance.now() - started) }));
+process.exit(0);

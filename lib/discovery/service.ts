@@ -1,3 +1,5 @@
+import { recordProviderUsage } from "@/lib/usage/record";
+import { runWithUsageContext } from "@/lib/usage/context";
 import { createDbClient } from "@/lib/db-client";
 import { hydrateNormalizedEstablishment, normalizeCompanySizeInput, canonicalizeEstablishment, normalizedToPresenterSource, mergeNormalizedEstablishments } from "@/lib/establishment-canonical";
 import { getDiscoveryAutoRefinementThreshold, getDiscoveryCacheTtlHours, getDiscoveryProvider, getMinimumCheckoutAmountCents } from "@/lib/env";
@@ -431,7 +433,10 @@ async function searchCompaniesWithCache(input: DiscoverySearchInput, signal?: Ab
   const pending = inFlightProviderSearches.get(cacheKey);
   if (pending) {
     try {
-      return { output: await pending, cached: false, cacheKey };
+      const shared = await pending;
+      // Busca idêntica simultânea consolidada: uma requisição ao fornecedor evitada.
+      await recordProviderUsage({ provider: "casadosdados", operation: "search", status: "cache_hit", fromCache: true });
+      return { output: shared, cached: false, cacheKey };
     } catch (error) {
       // A busca compartilhada foi cancelada por outro chamador: esta segue normalmente.
       if (!isCasaDosDadosAbort(error) || signal?.aborted) throw error;
@@ -441,6 +446,8 @@ async function searchCompaniesWithCache(input: DiscoverySearchInput, signal?: Ab
 
   const cached = await readProviderCache(cacheKey);
   if (cached) {
+    // Pesquisa servida do cache persistente: uma requisição ao fornecedor evitada.
+    await recordProviderUsage({ provider: "casadosdados", operation: "search", status: "cache_hit", fromCache: true });
     return { output: cached, cached: true, cacheKey };
   }
 
@@ -535,6 +542,13 @@ function applyPublicFilters<
 }
 
 export async function prepareSearchOrder(
+  input: PrepareSearchOrderInput,
+  options: { signal?: AbortSignal | null } = {}
+): Promise<ServiceResult<{ orderId: string; searchId: string; accessToken: string }>> {
+  return runWithUsageContext({ profileId: input.profileId ?? null, feature: "prepare_order" }, () => prepareSearchOrderInner(input, options));
+}
+
+async function prepareSearchOrderInner(
   input: PrepareSearchOrderInput,
   options: { signal?: AbortSignal | null } = {}
 ): Promise<ServiceResult<{ orderId: string; searchId: string; accessToken: string }>> {
@@ -799,6 +813,13 @@ function normalizeInput(input: DiscoverySearchInput) {
 }
 
 export async function runDiscoverySearch(
+  input: DiscoverySearchInput,
+  options: { signal?: AbortSignal | null } = {}
+): Promise<ServiceResult<{ searchId: string }>> {
+  return runWithUsageContext({ profileId: input.profileId ?? null, feature: "search" }, () => runDiscoverySearchInner(input, options));
+}
+
+async function runDiscoverySearchInner(
   input: DiscoverySearchInput,
   options: { signal?: AbortSignal | null } = {}
 ): Promise<ServiceResult<{ searchId: string }>> {

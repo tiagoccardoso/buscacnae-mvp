@@ -45,7 +45,7 @@ export default async function SearchPage({ searchParams }: SearchPageProps) {
   const quickSearchDefaults = !reuse ? getSearchFilterDefaultsFromQuickSearch(params) : null;
   if (quickSearchDefaults) {
     reuseDefaults = quickSearchDefaults;
-    reuseMessage = "Filtros preenchidos a partir da Busca rápida. Confira CNAE e cidade antes de buscar na Casa dos Dados.";
+    reuseMessage = "Filtros preenchidos a partir da Busca rápida. Confira CNAE e cidade antes de buscar.";
   }
   if (suggestedYear) {
     reuseDefaults = {

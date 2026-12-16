@@ -13,7 +13,7 @@ const percentFormat = new Intl.NumberFormat("pt-BR", { style: "percent", minimum
 export const PROVENANCE_LABELS: Record<AiProvenance, string> = { dado: "Dado", calculo: "Cálculo", ia: "Interpretação da IA" };
 
 const PROVENANCE_HINTS: Record<AiProvenance, string> = {
-  dado: "Lido diretamente dos registros da Casa dos Dados desta busca.",
+  dado: "Lido diretamente dos registros desta busca.",
   calculo: "Contagem, percentual ou mediana calculados pelo motor determinístico do BuscaCNAE.",
   ia: "Texto gerado pelo modelo de linguagem a partir dos números calculados; confira a tabela."
 };
@@ -278,7 +278,7 @@ export function AiAnswerCard({ answer, companyHrefBase, onAction, onAsk, command
               <dd>
                 {numberFormat.format(transparency.universe)} empresas
                 {transparency.universeCounts && transparency.universeCounts.reported > transparency.universe
-                  ? ` (a Casa dos Dados informou ${numberFormat.format(transparency.universeCounts.reported)}; veja “Por que este número?”)`
+                  ? ` (a fonte de dados informou ${numberFormat.format(transparency.universeCounts.reported)}; veja “Por que este número?”)`
                   : ""}
               </dd>
             </div>

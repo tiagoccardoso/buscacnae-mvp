@@ -5,7 +5,7 @@ export default function SearchResultLoading() {
         <span className="eyebrow">Resultado da busca</span>
         <h2 className="title-1">Carregando empresas…</h2>
         <p className="footnote cluster">
-          <span className="spinner" aria-hidden="true" /> Preparando a lista a partir da Casa dos Dados.
+          <span className="spinner" aria-hidden="true" /> Consultando informações empresariais.
         </p>
       </div>
     </section>

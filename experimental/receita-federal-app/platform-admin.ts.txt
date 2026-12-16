@@ -1,0 +1,17 @@
+/**
+ * Administração da plataforma (não confundir com o papel "admin" do workspace do CRM).
+ * Lista de permissão por e-mail em PLATFORM_ADMIN_EMAILS (separada por vírgula). Vazia = ninguém é admin.
+ * A checagem é sempre feita no servidor; esconder o link na interface NÃO é controle de acesso.
+ */
+export function getPlatformAdminEmails(): string[] {
+  return (process.env.PLATFORM_ADMIN_EMAILS ?? "")
+    .split(",")
+    .map((item) => item.trim().toLowerCase())
+    .filter(Boolean);
+}
+
+export function isPlatformAdmin(email: string | null | undefined): boolean {
+  const normalized = (email ?? "").trim().toLowerCase();
+  if (!normalized) return false;
+  return getPlatformAdminEmails().includes(normalized);
+}

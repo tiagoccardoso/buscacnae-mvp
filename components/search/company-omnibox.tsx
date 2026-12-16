@@ -94,7 +94,7 @@ export function CompanyOmnibox() {
           onChange={(event) => setQuery(event.target.value)}
           aria-controls={resultsId}
         />
-        <span className="field-help">Aceita erros de digitação e acentos. Empresas novas continuam sendo buscadas na Casa dos Dados.</span>
+        <span className="field-help">Aceita erros de digitação e acentos. Empresas novas continuam sendo buscadas na base de empresas.</span>
       </label>
 
       <div id={resultsId} className="omnibox-results" aria-live="polite" aria-busy={visible.status === "loading"}>
@@ -139,7 +139,7 @@ export function CompanyOmnibox() {
                       </span>
                       {hit.primaryCnaeLabel ? <span className="footnote">{hit.primaryCnaeLabel}</span> : null}
                       {hit.sourceFetchedAt ? (
-                        <span className="footnote">Casa dos Dados em {formatDate(hit.sourceFetchedAt)} · revalidado ao abrir</span>
+                        <span className="footnote">Cadastro atualizado em {formatDate(hit.sourceFetchedAt)} · revalidado ao abrir</span>
                       ) : null}
                     </Link>
                   </li>

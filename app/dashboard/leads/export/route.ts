@@ -66,7 +66,7 @@ export async function GET(request: Request) {
       meta?.stage ?? "new",
       score.score,
       scoreExplanation(score),
-      "official:Casa dos Dados"
+      "official:cadastro_empresarial"
     ];
     lines.push(values.map(csv).join(","));
   }

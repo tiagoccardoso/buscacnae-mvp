@@ -79,7 +79,7 @@ function searchClient() {
 
 export class CompanySearchUnavailableError extends Error {
   constructor() {
-    super("A busca na sua base está indisponível agora. A busca de novas empresas (Casa dos Dados) continua funcionando.");
+    super("A busca na sua base está indisponível agora. A busca de novas empresas continua funcionando.");
     this.name = "CompanySearchUnavailableError";
   }
 }

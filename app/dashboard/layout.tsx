@@ -2,6 +2,7 @@ import type { Metadata } from "next";
 import { redirect } from "next/navigation";
 import { getCurrentUser } from "@/lib/auth/server";
 import { DashboardNav } from "@/components/dashboard-nav";
+import { isPlatformAdmin } from "@/lib/admin/platform-admin";
 
 export const metadata: Metadata = {
   robots: {
@@ -32,7 +33,7 @@ export default async function DashboardLayout({
               {user.email} · Compra avulsa por lista
             </p>
           </div>
-          <DashboardNav />
+          <DashboardNav showAdmin={await isPlatformAdmin(user.id)} />
         </header>
 
         <div className="dashboard-body">{children}</div>

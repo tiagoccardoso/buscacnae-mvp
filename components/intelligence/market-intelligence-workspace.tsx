@@ -225,7 +225,7 @@ export function MarketIntelligenceWorkspace({
             filters={filters}
             palette={palette}
             maxItems={12}
-            note="Município do cadastro (Casa dos Dados), identificado na base IBGE."
+            note="Município do cadastro, identificado na base IBGE."
             onToggle={toggleFacet}
             onClear={clearFacet}
           />
@@ -366,7 +366,7 @@ export function MarketIntelligenceWorkspace({
       </section>
 
       <p className="footnote">
-        Fonte: cadastro das empresas retornadas pela Casa dos Dados nesta busca. Cálculos determinísticos (contagens, somas, média e
+        Fonte: cadastro das empresas retornadas nesta busca. Cálculos determinísticos (contagens, somas, média e
         mediana), sem estimativas nem IA. Data de referência: {formatDay(report.referenceDate)}.
       </p>
     </div>

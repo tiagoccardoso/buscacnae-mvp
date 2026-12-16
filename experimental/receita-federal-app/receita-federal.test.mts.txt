@@ -1,0 +1,231 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+
+/**
+ * Provedor receita_federal (MotherDuck): bloqueio por ambiente, SQL parametrizado, mapeamento,
+ * isolamento de cache por provedor/competência e persistência que nunca altera linhas existentes.
+ * Nenhum teste aqui acessa rede, MotherDuck ou banco: o executor de SQL é injetado.
+ */
+process.env.MOTHERDUCK_RO_TOKEN = "token-de-teste";
+process.env.MOTHERDUCK_DATABASE = "buscacnae_dev";
+process.env.CASA_DOS_DADOS_API_KEY = "test-key";
+delete process.env.VERCEL_ENV;
+delete process.env.RECEITA_FEDERAL_ENABLED;
+delete process.env.DISCOVERY_PROVIDER;
+
+const env = await import("../lib/env.ts");
+const rf = await import("../lib/discovery/providers/receita-federal.ts");
+const service = await import("../lib/discovery/service.ts");
+const persistence = await import("../lib/discovery/persistence.ts");
+
+const baseInput = { profileId: "p", cnae: "4781400", cityName: "Pato Branco", stateCode: "pr" };
+
+function withEnv(values: Record<string, string | undefined>, fn: () => void) {
+  const previous: Record<string, string | undefined> = {};
+  for (const [key, value] of Object.entries(values)) {
+    previous[key] = process.env[key];
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  }
+  try {
+    fn();
+  } finally {
+    for (const [key, value] of Object.entries(previous)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+}
+
+test("provedor padrão é a Casa dos Dados; a Receita Federal exige flag e não roda em produção", () => {
+  withEnv({ DISCOVERY_PROVIDER: undefined, RECEITA_FEDERAL_ENABLED: undefined, VERCEL_ENV: undefined }, () => {
+    assert.equal(env.getDiscoveryProvider(), "casadosdados");
+  });
+  withEnv({ DISCOVERY_PROVIDER: "receita_federal", RECEITA_FEDERAL_ENABLED: undefined, VERCEL_ENV: undefined }, () => {
+    assert.equal(env.getDiscoveryProvider(), "casadosdados", "sem RECEITA_FEDERAL_ENABLED");
+  });
+  withEnv({ DISCOVERY_PROVIDER: "receita_federal", RECEITA_FEDERAL_ENABLED: "true", VERCEL_ENV: undefined }, () => {
+    assert.equal(env.getDiscoveryProvider(), "receita_federal");
+  });
+  withEnv({ DISCOVERY_PROVIDER: "receita_federal", RECEITA_FEDERAL_ENABLED: "true", VERCEL_ENV: "preview" }, () => {
+    assert.equal(env.getDiscoveryProvider(), "receita_federal");
+  });
+  withEnv({ DISCOVERY_PROVIDER: "receita_federal", RECEITA_FEDERAL_ENABLED: "true", VERCEL_ENV: "production" }, () => {
+    assert.equal(env.getDiscoveryProvider(), "casadosdados", "produção da Vercel nunca usa a RF");
+    assert.equal(env.isReceitaFederalEnabled(), false);
+  });
+  withEnv({ DISCOVERY_PROVIDER: "qualquer-coisa", RECEITA_FEDERAL_ENABLED: "true", VERCEL_ENV: undefined }, () => {
+    assert.equal(env.getDiscoveryProvider(), "casadosdados", "valor desconhecido mantém a produção");
+  });
+});
+
+test("o app usa somente o token de leitura do MotherDuck", () => {
+  withEnv({ MOTHERDUCK_RO_TOKEN: "ro", MOTHERDUCK_TOKEN: "escrita" }, () => {
+    assert.equal(env.getMotherDuckConfig().token, "ro");
+  });
+  withEnv({ MOTHERDUCK_RO_TOKEN: undefined, MOTHERDUCK_TOKEN: "escrita" }, () => {
+    assert.throws(() => env.getMotherDuckConfig(), "não pode cair para o token de escrita");
+  });
+});
+
+test("SQL é parametrizado: valores do usuário nunca entram no texto da consulta", () => {
+  const input = {
+    ...baseInput,
+    requireEmail: true,
+    requirePhone: true,
+    mobileOnly: true,
+    simplesOnly: true,
+    companySizes: ["MEI", "Empresa de Pequeno Porte"],
+    capitalSocialMin: 1000,
+    capitalSocialMax: 50000,
+    activityStartYear: 2020,
+    activityStartYearExact: false
+  };
+  const query = rf.buildReceitaFederalSearchQuery(input, 4118501, { database: "buscacnae_dev", limit: 500 });
+  assert.deepEqual(query.params, ["PR", 4781400, 4118501, 1000, 50000, 2020]);
+  for (const value of ["PR", "4781400", "4118501", "50000", "2020"]) {
+    assert.equal(query.sql.includes(`'${value}'`), false, `${value} não pode ser interpolado`);
+  }
+  assert.match(query.sql, /e\.uf = \?/);
+  assert.match(query.sql, /e\.mei = true/);
+  assert.match(query.sql, /e\.porte = 3/);
+  assert.match(query.sql, /year\(e\.abertura\) >= CAST\(\? AS INTEGER\)/);
+  assert.match(query.sql, /ORDER BY e\.cnpj LIMIT 500/, "ordenação determinística e limite fixo");
+  assert.equal(/select \*/i.test(query.sql), false, "sem SELECT *");
+  assert.match(query.countSql, /^SELECT count\(\*\)/);
+  assert.deepEqual(query.params, rf.buildReceitaFederalSearchQuery(input, 4118501, { database: "buscacnae_dev", limit: 1 }).params);
+});
+
+test("entradas inválidas e nome de banco malicioso são recusados", () => {
+  assert.throws(() => rf.buildReceitaFederalSearchQuery({ ...baseInput, cnae: "abc" }, null, { database: "db", limit: 10 }), /inválidos/);
+  assert.throws(() => rf.buildReceitaFederalSearchQuery({ ...baseInput, stateCode: "P'R" }, null, { database: "db", limit: 10 }), /inválidos/);
+  assert.throws(() => rf.buildReceitaFederalSearchQuery(baseInput, null, { database: "db; DROP TABLE x", limit: 10 }), /inválido/);
+  const clamped = rf.buildReceitaFederalSearchQuery(baseInput, null, { database: "db", limit: 99_999_999 });
+  assert.match(clamped.sql, /LIMIT 10000$/, "limite máximo contra extração em massa");
+});
+
+test("mapeamento preserva desconhecido como NULL e sinaliza contatos não verificados", () => {
+  const row = {
+    cnpj: "12345678000195", matriz: true, fantasia: " Loja Exemplo ", razao_social: "EXEMPLO COMERCIO LTDA", uf: "PR", mun_ibge: 4118501,
+    cnae: 4781400, cnaes_sec: "1412601,4642701", abertura: "2015-03-02", cep: "85501000", tipo_logradouro: "RUA", logradouro: "DAS FLORES",
+    numero: "10", complemento: null, bairro: "CENTRO", tel1: null, tel2: "46999998888", email: "contato@exemplo.com.br",
+    capital: 5000, porte: 1, natureza: 2062, simples: null, mei: false
+  };
+  const dims = {
+    cnaes: new Map([[4781400, "Comércio varejista de artigos do vestuário"], [1412601, "Confecção de peças"]]),
+    naturezas: new Map([[2062, "Sociedade Empresária Limitada"]]),
+    portes: new Map([[1, "MICRO EMPRESA"]]),
+    cities: new Map([[4118501, "Pato Branco"]])
+  };
+  const mapped = rf.mapReceitaFederalRow(row, { competencia: "2026-12", dimensions: dims });
+  assert.ok(mapped);
+  assert.equal(mapped.cnpj, "12345678000195");
+  assert.equal(mapped.cnpjRoot, "12345678");
+  assert.equal(mapped.primaryCnaeCode, "4781400");
+  assert.equal(mapped.primaryCnaeDescription, "Comércio varejista de artigos do vestuário");
+  assert.equal(mapped.legalNatureCode, "2062");
+  assert.equal(mapped.cityName, "Pato Branco");
+  assert.equal(mapped.cityIbge, "4118501");
+  assert.equal(mapped.simplesOptIn, null, "sem registro no Simples = desconhecido, não false");
+  assert.equal(mapped.meiOptIn, false);
+  assert.equal(mapped.phone, "(46) 99999-8888", "usa o telefone secundário quando o principal é nulo, no formato padrão do app");
+  assert.equal(mapped.registrationStatus, "ATIVA");
+  assert.equal(mapped.country, "Brasil");
+  assert.equal(Array.isArray(mapped.secondaryCnaes) && (mapped.secondaryCnaes as unknown[]).length, 2);
+  const payload = mapped.providerPayload as Record<string, unknown>;
+  assert.equal(payload._fonte, "receita_federal");
+  assert.equal(payload.competencia, "2026-12");
+  assert.equal(payload.contatos_cadastrais_nao_verificados, true);
+  assert.equal(rf.mapReceitaFederalRow({ cnpj: "" }, { competencia: null }), null);
+});
+
+test("cidade desconhecida devolve resultado vazio, nunca uma busca estadual silenciosa", async () => {
+  rf.resetReceitaFederalCaches();
+  const calls: string[] = [];
+  const runner: import("../lib/discovery/providers/receita-federal.ts").ReceitaFederalRunner = async (sql) => {
+    calls.push(sql);
+    return [];
+  };
+  const output = await rf.searchWithReceitaFederal({ ...baseInput, cityName: "Cidade Que Nao Existe" }, { runner });
+  assert.equal(output.normalized.length, 0);
+  assert.equal(output.providerTotalResults, 0);
+  assert.equal(calls.some((sql) => sql.includes("rf_estabelecimentos")), false, "não consulta estabelecimentos");
+});
+
+test("busca com executor injetado informa total, limite atingido e competência", async () => {
+  rf.resetReceitaFederalCaches();
+  const runner: import("../lib/discovery/providers/receita-federal.ts").ReceitaFederalRunner = async (sql) => {
+    if (sql.includes("rf_competencias")) return [{ competencia: "2026-12" }];
+    if (sql.includes("FROM buscacnae_dev.main.rf_municipios WHERE uf")) return [{ ibge: 4118501 }];
+    if (sql.includes("count(*)")) return [{ total: 3n }];
+    if (sql.includes("rf_estabelecimentos")) return [{ cnpj: "12345678000195", razao_social: "A LTDA", uf: "PR", mun_ibge: 4118501, cnae: 4781400, porte: 1, natureza: 2062 }];
+    return [];
+  };
+  const output = await rf.searchWithReceitaFederal(baseInput, { runner });
+  assert.equal(output.provider, "receita_federal");
+  assert.equal(output.competencia, "2026-12");
+  assert.equal(output.providerTotalResults, 3, "BIGINT do DuckDB vira number");
+  assert.equal(output.fetchedResults, 1);
+  assert.equal(output.hitFetchLimit, true);
+  assert.equal(output.normalized[0].companyName, "A LTDA");
+});
+
+test("cache isolado por provedor e competência; chave da Casa dos Dados inalterada", () => {
+  const legacy = service.buildProviderCacheKey(baseInput);
+  assert.equal(service.buildProviderCacheKey(baseInput, { provider: "casadosdados" }), legacy, "mesma chave de antes");
+  const dez = service.buildProviderCacheKey(baseInput, { provider: "receita_federal", competencia: "2026-12" });
+  const jan = service.buildProviderCacheKey(baseInput, { provider: "receita_federal", competencia: "2027-01" });
+  assert.notEqual(dez, legacy);
+  assert.notEqual(dez, jan, "nova competência invalida o cache");
+  assert.equal(dez, service.buildProviderCacheKey({ ...baseInput, cityName: "PATO BRANCO" }, { provider: "receita_federal", competencia: "2026-12" }));
+});
+
+test("persistência ifMissing nunca atualiza linhas existentes e recupera os ids", async () => {
+  const calls: Array<{ op: string; payload?: unknown; options?: Record<string, unknown> }> = [];
+  const fakeDb = {
+    from(table: string) {
+      assert.equal(table, "establishments");
+      return {
+        upsert(payload: unknown, options: Record<string, unknown>) {
+          calls.push({ op: "upsert", payload, options });
+          return Promise.resolve({ error: null });
+        },
+        select() {
+          return {
+            in(_column: string, values: string[]) {
+              calls.push({ op: "lookup", payload: values });
+              return Promise.resolve({ data: values.map((cnpj, index) => ({ id: `id-${index}`, cnpj })), error: null });
+            }
+          };
+        }
+      };
+    }
+  };
+  const rows = [
+    { cnpj: "12345678000195", companyName: "A" },
+    { cnpj: "98765432000110", companyName: "B" }
+  ];
+  const ids = await persistence.upsertEstablishments(fakeDb as never, rows as never, { ifMissing: true });
+  assert.equal(calls[0].options?.ignoreDuplicates, true, "ON CONFLICT DO NOTHING");
+  assert.equal(calls[1].op, "lookup");
+  assert.equal(ids.get("12345678000195"), "id-0");
+  assert.equal(ids.size, 2);
+});
+
+test("flag: VERCEL_ENV desconhecido bloqueia; NODE_ENV=production sem VERCEL_ENV exige confirmação", () => {
+  withEnv({ DISCOVERY_PROVIDER: "receita_federal", RECEITA_FEDERAL_ENABLED: "true", VERCEL_ENV: "staging-x", NODE_ENV: "development" }, () => {
+    assert.equal(env.getDiscoveryProvider(), "casadosdados");
+  });
+  withEnv({ DISCOVERY_PROVIDER: "receita_federal", RECEITA_FEDERAL_ENABLED: "true", VERCEL_ENV: undefined, NODE_ENV: "production", RECEITA_FEDERAL_ALLOW_NODE_PRODUCTION: undefined }, () => {
+    assert.equal(env.getDiscoveryProvider(), "casadosdados");
+  });
+  withEnv({ DISCOVERY_PROVIDER: "receita_federal", RECEITA_FEDERAL_ENABLED: "true", VERCEL_ENV: undefined, NODE_ENV: "production", RECEITA_FEDERAL_ALLOW_NODE_PRODUCTION: "true" }, () => {
+    assert.equal(env.getDiscoveryProvider(), "receita_federal");
+  });
+});
+
+test("mobileOnly prefere o telefone celular (tel2) quando tel1 é fixo", () => {
+  const row = { cnpj: "12345678000195", razao_social: "A", tel1: "4632231234", tel2: "46999998888" };
+  assert.match(rf.mapReceitaFederalRow(row, { competencia: null, preferMobile: true })!.phone ?? "", /99999-8888/);
+  assert.match(rf.mapReceitaFederalRow(row, { competencia: null })!.phone ?? "", /3223-1234/);
+});

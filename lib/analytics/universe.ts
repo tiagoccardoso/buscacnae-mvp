@@ -134,7 +134,7 @@ export function describeUniverse(counts: UniverseCounts): UniverseNote[] {
     notes.push({
       key: "not-stored",
       count: notStored,
-      text: "informadas pela Casa dos Dados, mas não carregadas nesta busca (limite de resultados por busca)"
+      text: "informadas pela fonte de dados, mas não carregadas nesta busca (limite de resultados por busca)"
     });
   if (counts.locked > 0) notes.push({ key: "locked", count: counts.locked, text: "liberadas somente após a compra da lista" });
   if (counts.overLimit > 0)

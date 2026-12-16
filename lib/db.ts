@@ -32,6 +32,10 @@ function getTestExecutor() {
   return (globalThis as GlobalWithExecutor)[TEST_EXECUTOR_KEY] ?? null;
 }
 
+export function hasQueryExecutorForTests() {
+  return getTestExecutor() !== null;
+}
+
 export function setQueryExecutorForTests(executor: QueryExecutor | null) {
   if (process.env.NODE_ENV === "production") throw new Error("Executor de teste não pode ser usado em produção.");
   (globalThis as GlobalWithExecutor)[TEST_EXECUTOR_KEY] = executor;
