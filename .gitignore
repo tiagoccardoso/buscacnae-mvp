@@ -56,3 +56,11 @@ Thumbs.db
 public/cesium/
 public/maplibre/
 *.tsbuildinfo
+
+# Python local e bancos/dados locais (dados brutos da Receita Federal nunca no repositório)
+.venv/
+__pycache__/
+*.pyc
+*.duckdb
+*.duckdb.wal
+*.parquet
